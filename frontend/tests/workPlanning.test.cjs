@@ -18,9 +18,10 @@ function load(relative) {
   }, m, m.exports);
   return m.exports;
 }
-const { dropActivity, activityDateConstraintError, activityDateWarning, activityDateStatus, isGalleryBmaStatus, isTargetDay, planningMetrics, dayLoad, provisionalDayLoad, displayedDayLoad, specialtyWorkload, distributeBatch, prepareDraggedOrder, activityPlanningComplete, readyForAutoConfirmation, conflictingBlocks, allocatedDuration, weeklyBalance, pendingActivity, scheduleSelectedDays, proposedDays, activityCategory, resequenceWeek, laborHelperCandidates, addLaborHelper, returnOrderToPortfolio } = load("utils/workPlanning");
+const { dropActivity, activityDateConstraintError, activityDateWarning, activityDateStatus, orderPeriodState, isGalleryBmaStatus, isOverduePm, isUnexecutedOverduePm, isTargetDay, planningMetrics, dayLoad, provisionalDayLoad, displayedDayLoad, specialtyWorkload, distributeBatch, materializePositionedOrders, prepareDraggedOrder, activityPlanningComplete, readyForAutoConfirmation, conflictingBlocks, allocatedDuration, weeklyBalance, pendingActivity, scheduleSelectedDays, proposedDays, activityCategory, resequenceWeek, laborHelperCandidates, addLaborHelper, returnOrderToPortfolio } = load("utils/workPlanning");
 const { matchesOrderSpecialty, missingPlanningData, plannedLabor, plannedBmaOrders } = load("utils/plannedLabor");
 const { preparationRequirements, underAllocatedPreparationOrders } = load("utils/plannedLabor");
+const { planningLoadSummary } = load("utils/workPlanning");
 function fixture() {
   return {
     inicio: "2026-10-26", fim: "2026-10-27",
@@ -33,6 +34,45 @@ function fixture() {
     blocos: [], indisponibilidades: [],
   };
 }
+test("load summary counts distinct PM and corrective orders and reuses scheduled HxH", () => {
+  const plan = fixture();
+  plan.ordens[0].dados.description = "PM3 - Inspecao";
+  plan.ordens[0].sincronizado_em = "2026-11-09T10:00:00Z";
+  plan.ordens[1].sincronizado_em = "2026-11-09T11:00:00Z";
+  plan.atualizado_em = "2027-01-01T10:00:00Z";
+  plan.ordens.push({ ...plan.ordens[0] });
+  plan.blocos = [
+    { id: "pm-a", ot: "RES:PM1", dia: plan.inicio, horas: 3, executantes: ["A", "B"] },
+    { id: "pm-b", ot: "RES:PM1", dia: plan.fim, horas: 2, executantes: ["A", "B"] },
+    { id: "corrective-a", ot: "RES:E1", dia: plan.fim, horas: 1, executantes: ["A"] },
+  ];
+  const summary = planningLoadSummary(plan);
+  assert.deepEqual(summary.portfolio.pm, { count: 1, hours: 20, missingHours: 0, scheduled: 1, pending: 1, allocatedHours: 10 });
+  assert.deepEqual(summary.portfolio.corretiva, { count: 1, hours: 12, missingHours: 0, scheduled: 1, pending: 1, allocatedHours: 1 });
+  assert.equal(summary.scheduled, 2);
+  assert.equal(summary.allocatedHours, 11);
+  assert.equal(summary.remaining, 21);
+  assert.equal(summary.categories.pm3, 1);
+  assert.equal(summary.latestBmaSync, "2026-11-09T11:00:00Z");
+});
+test("load summary separates unknown estimates from known zero and uses current requirements", () => {
+  const plan = fixture();
+  plan.requisitos["RES:PM1"].duracao = null;
+  plan.requisitos["RES:E1"].duracao = null;
+  plan.ordens[1].dados.estlabhrs = 0;
+  plan.ordens[0].sincronizado_em = "invalid-date";
+  plan.ordens[1].sincronizado_em = "2026-11-09T11:00:00Z";
+  const unknown = planningLoadSummary(plan);
+  assert.equal(unknown.portfolio.pm.missingHours, 1);
+  assert.equal(unknown.portfolio.corretiva.missingHours, 0);
+  assert.equal(unknown.portfolio.corretiva.hours, 0);
+  assert.equal(unknown.scheduled, 0);
+  assert.equal(unknown.latestBmaSync, "2026-11-09T11:00:00Z");
+  plan.requisitos["RES:PM1"].duracao = 4;
+  plan.requisitos["RES:PM1"].pessoas = 3;
+  plan.ordens[0].dados.estlabhrs = 99;
+  assert.equal(planningLoadSummary(plan).portfolio.pm.hours, 12);
+});
 test("drop creates simultaneous daily blocks and shared PM/corrective capacity", () => {
   const plan = fixture();
   plan.blocos = dropActivity(plan, "RES:PM1", "2026-10-26", "A");
@@ -59,6 +99,21 @@ test("manual multi-person drop uses only the explicitly selected crew", () => {
   assert.equal(invalidTeam.blocos.length, 0);
   assert.match(invalidTeam.mensagens[0], /exatamente 2 executantes/);
 });
+test("time-aware batch allocation avoids occupied intervals and keeps the selected shift", () => {
+  const plan = fixture();
+  plan.requisitos["RES:PM1"] = { ...plan.requisitos["RES:PM1"], duracao: 6, pessoas: 2 };
+  plan.blocos = [{ id: "existing", ot: "RES:E1", dia: plan.inicio, inicio: 10, horas: 2, executantes: ["A", "B"] }];
+
+  const result = distributeBatch(plan, ["RES:PM1"], "A", plan.inicio, false, ["A", "B"], 8,
+    [plan.inicio, plan.fim]);
+  const assigned = result.blocos.filter((block) => block.ot === "RES:PM1");
+
+  assert.deepEqual(assigned.map(({ dia, inicio, horas }) => ({ dia, inicio, horas })), [
+    { dia: plan.inicio, inicio: 8, horas: 2 },
+    { dia: plan.fim, inicio: 8, horas: 4 },
+  ]);
+  assert.deepEqual(result.mensagens, []);
+});
 test("not-before stays enforced while a late exact drop is allowed and marked", () => {
   const plan = fixture(), order = plan.ordens[0];
   plan.fim = "2026-10-28";
@@ -74,6 +129,86 @@ test("not-before stays enforced while a late exact drop is allowed and marked", 
   assert.match(invalidDrop.mensagens[0], /não iniciar antes/);
   const lateDrop = distributeBatch(plan, ["RES:PM1"], "A", "2026-10-28", true);
   assert.equal(lateDrop.blocos[0].dia, "2026-10-28");
+});
+test("overdue PM deadlines use the system-local date and identify planned unexecuted orders", () => {
+  const order = {
+    wonum: "PM-OVERDUE", status: "PREPARED", lead: "B114376",
+    dados: { worktype: "S", description: "PM3 - Manutenção", schedstart: "2026-11-20T08:00:00-03:00", fnlconstraint: "2026-11-26" },
+  };
+  assert.equal(isOverduePm(order, "2026-11-27"), true);
+  assert.equal(isUnexecutedOverduePm(order, "2026-11-27"), true);
+  assert.equal(isOverduePm(order, "2026-11-26"), false);
+  assert.equal(isOverduePm({ ...order, status: "COMP" }, "2026-11-27"), false);
+  assert.equal(isOverduePm({ ...order, dados: { ...order.dados, fnlconstraint: "" } }, "2026-11-27"), false);
+  assert.equal(isOverduePm({ ...order, dados: { ...order.dados, description: "Inspeção preventiva" } }, "2026-11-27"), false);
+  assert.equal(isUnexecutedOverduePm({ ...order, status: "INPRG" }, "2026-11-27"), true);
+  assert.equal(isUnexecutedOverduePm({ ...order, lead: "" }, "2026-11-27"), false);
+  assert.equal(isUnexecutedOverduePm({ ...order, dados: { ...order.dados, schedstart: "2026-11-28T08:00:00-03:00" } }, "2026-11-27"), false);
+});
+test("confirmation converts a fully prepared positioned order into scheduled hours", () => {
+  const plan = fixture();
+  plan.requisitos["RES:PM1"] = { ...plan.requisitos["RES:PM1"], duracao: 1, pessoas: 1 };
+  plan.posicionamentos = [{ ot: "RES:PM1", executante: "A", dia: plan.inicio }];
+
+  const result = materializePositionedOrders(plan);
+
+  assert.deepEqual(result.messages, []);
+  assert.deepEqual(result.plan.posicionamentos, []);
+  assert.equal(allocatedDuration(result.plan, "RES:PM1"), 1);
+  assert.equal(result.plan.blocos[0].executantes[0], "A");
+  assert.equal(result.plan.blocos[0].dia, plan.inicio);
+});
+test("confirmation leaves positioned orders pending when duration or crew is incomplete", () => {
+  const missingDuration = fixture();
+  missingDuration.requisitos["RES:PM1"] = { ...missingDuration.requisitos["RES:PM1"], duracao: null, pessoas: 1 };
+  missingDuration.posicionamentos = [{ ot: "RES:PM1", executante: "A", dia: missingDuration.inicio }];
+  const durationResult = materializePositionedOrders(missingDuration);
+  assert.equal(durationResult.plan, missingDuration);
+  assert.match(durationResult.messages[0], /PM1: informe a duração/);
+
+  const multiplePeople = fixture();
+  multiplePeople.requisitos["RES:PM1"] = { ...multiplePeople.requisitos["RES:PM1"], duracao: 1, pessoas: 2 };
+  multiplePeople.posicionamentos = [{ ot: "RES:PM1", executante: "A", dia: multiplePeople.inicio }];
+  const crewResult = materializePositionedOrders(multiplePeople);
+  assert.equal(crewResult.plan, multiplePeople);
+  assert.match(crewResult.messages[0], /selecione a equipe completa/);
+});
+test("order period states count late, remaining and future calendar days", () => {
+  const order = { wonum: "PM-PERIOD", status: "PREPARED", dados: { sneconstraint: "2026-11-20", fnlconstraint: "2026-11-25" } };
+  assert.deepEqual(orderPeriodState(order, "2026-11-27"), {
+    state: "overdue", days: 2, start: "2026-11-20", end: "2026-11-25",
+  });
+  assert.equal(orderPeriodState({ ...order, dados: { sneconstraint: "2026-11-28", fnlconstraint: "2026-12-01" } }, "2026-11-27").state, "future");
+  assert.equal(orderPeriodState(order, "2026-11-25").state, "within");
+  assert.equal(orderPeriodState({ ...order, status: "COMP" }, "2026-11-27").state, "finalized");
+  assert.equal(orderPeriodState({ ...order, dados: {} }, "2026-11-27").state, "unknown");
+});
+test("overdue selection requires today's date to be after the finish constraint", () => {
+  const pm = { wonum: "PM-STATUS", dados: { worktype: "I", description: "PM2 - Inspeção", sneconstraint: "2026-12-01", fnlconstraint: "2026-12-12" } };
+  for (const status of ["PREPARED", "WFSCH", "WSCH"]) {
+    assert.equal(isOverduePm({ ...pm, status }, "2026-12-03"), false, status);
+    assert.equal(orderPeriodState({ ...pm, status }, "2026-12-03").state, "within", status);
+  }
+  assert.equal(orderPeriodState({ ...pm, status: "INPRG" }, "2026-12-12").state, "within");
+  assert.equal(isOverduePm({ ...pm, status: "INPRG" }, "2026-12-13"), true);
+  assert.equal(orderPeriodState({ ...pm, status: "INPRG" }, "2026-12-13").state, "overdue");
+  const inProgressWithinDeadline = {
+    ...pm, status: "INPRG",
+    dados: { ...pm.dados, sneconstraint: "2026-12-01", fnlconstraint: "2026-12-12" },
+  };
+  assert.equal(isOverduePm(inProgressWithinDeadline, "2026-12-03"), false);
+  assert.equal(orderPeriodState(inProgressWithinDeadline, "2026-12-03").state, "within");
+  const inProgressPastDeadline = {
+    ...inProgressWithinDeadline, dados: { ...inProgressWithinDeadline.dados, fnlconstraint: "2026-12-02" },
+  };
+  assert.equal(isOverduePm(inProgressPastDeadline, "2026-12-03"), true);
+  assert.equal(orderPeriodState(inProgressPastDeadline, "2026-12-03").state, "overdue");
+  const expiredCorrective = {
+    wonum: "CORRECTIVE-EXPIRED", status: "PREPARED",
+    dados: { worktype: "E", description: "Falha corretiva", fnlconstraint: "2026-12-02" },
+  };
+  assert.equal(orderPeriodState(expiredCorrective, "2026-12-03").state, "overdue");
+  assert.equal(orderPeriodState({ ...expiredCorrective, status: "COMP" }, "2026-12-03").state, "finalized");
 });
 test("dropping on an executor name may allocate late and still reports the deadline", () => {
   const plan = fixture();

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 import unicodedata
 from typing import Any
 
@@ -394,10 +395,22 @@ def create_ronda_work_order(
     if not order.get("equipment") or not order.get("description_longdescription"):
         raise BMAServiceError("A OT de Ronda está sem equipamento ou descrição longa.")
 
+    sharepoint_ids = order.get("sharepoint_ids")
+    if not isinstance(sharepoint_ids, list) or not sharepoint_ids:
+        raise BMAServiceError("A OT de Ronda não possui IDs SharePoint para incluir no título.")
+    try:
+        sharepoint_ids = [str(int(item_id)) for item_id in sharepoint_ids if int(item_id) > 0]
+        execution_date = datetime.strptime(str(order.get("start_date") or ""), "%d/%m/%Y").strftime("%d/%m/%y")
+    except (TypeError, ValueError) as exc:
+        raise BMAServiceError("A OT de Ronda está sem IDs SharePoint ou data de execução válidos.") from exc
+    round_name = " ".join(str(order.get("ronda") or "").split()).upper()
+    if len(sharepoint_ids) != len(order["sharepoint_ids"]) or not round_name:
+        raise BMAServiceError("A OT de Ronda está sem IDs SharePoint ou modalidade válidos.")
+
     number = _open_new_order(driver)
     if on_number:
         on_number(number)
-    title = f"SITE-NFE-{order['ronda']}"
+    title = f"SITE - NFE - Nº {', '.join(sharepoint_ids)} - {round_name} - {execution_date}"
     equipment = str(order["equipment"])
     work_type = "T"
     refers_to = str(order.get("refers_to") or "3 AVAIL")

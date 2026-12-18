@@ -10,7 +10,8 @@
   --michelin-blue: 39 80 155;        /* #27509B */
   --michelin-dark-blue: 0 32 91;     /* #00205B */
   --michelin-yellow: 252 229 0;      /* #FCE500 */
-  --michelin-green: 132 189 0;       /* #84BD00 */
+  --michelin-green: 164 214 94;      /* #A4D65E */
+  --michelin-purple: 88 44 131;      /* #582C83 */
   --michelin-gray: 83 86 90;         /* #53565A */
   --michelin-white: 255 255 255;
   --michelin-black: 0 0 0;
@@ -20,9 +21,9 @@
     box-shadow 180ms ease, fill 180ms ease;
 }
 
-/* ───────────── Michelin Professional (padrão): claro, cabeçalho azul, amarelo nos destaques ───────────── */
+/* ───────────── Michelin Blue: corporate blue premium ───────────── */
 :root,
-[data-theme="michelin-professional"] {
+[data-theme="michelin-blue"] {
   color-scheme: light;
   --background: 241 244 249;
   --foreground: 10 28 64;
@@ -44,6 +45,7 @@
   --success: 74 138 0;
   --warning: 176 120 0;
   --danger: 196 43 52;
+  --danger-foreground: 255 255 255;
   --info: var(--michelin-blue);
   --chart-1: var(--michelin-blue);
   --chart-2: 252 196 0;
@@ -54,6 +56,10 @@
   --header-foreground: 255 255 255;
   --shadow-color: 0 32 91;
   --shadow-strength: 0.08;
+  --action-start: 39 80 155;
+  --action-mid: 22 65 135;
+  --action-end: 0 32 91;
+  --action-shadow: 0 32 91;
 
   /* Escalas legadas: no tema claro, "white" vira tinta escura e "slate" claro vira texto escuro. */
   --white: 0 32 91;
@@ -96,152 +102,162 @@
   --surface-sunken: 246 248 252;
 }
 
-/* ───────────── Command Center: escuro azul-marinho para uso prolongado ───────────── */
-[data-theme="command-center"] {
+/* ───────────── Michelin Purple: executive purple dark ───────────── */
+[data-theme="michelin-purple"] {
   color-scheme: dark;
-  --background: 5 16 38;
-  --foreground: 230 236 246;
-  --surface: 10 27 58;
-  --surface-elevated: 14 36 74;
-  --card: 11 30 63;
-  --card-foreground: 230 236 246;
-  --primary: 86 140 230;
+  --background: 24 16 32;
+  --foreground: 246 241 250;
+  --surface: 31 22 42;
+  --surface-elevated: 43 31 57;
+  --card: 37 26 50;
+  --card-foreground: 246 241 250;
+  --primary: var(--michelin-purple);
   --primary-foreground: 255 255 255;
-  --secondary: 20 44 88;
-  --secondary-foreground: 220 230 246;
+  --secondary: 59 42 76;
+  --secondary-foreground: 240 231 248;
   --accent: var(--michelin-yellow);
-  --accent-foreground: 0 32 91;
-  --muted: 18 40 80;
-  --muted-foreground: 150 166 190;
-  --border: 40 70 120;
-  --input: 46 78 130;
-  --ring: 110 160 240;
-  --success: 132 189 0;
+  --accent-foreground: 28 19 39;
+  --muted: 49 37 62;
+  --muted-foreground: 190 178 203;
+  --border: 78 62 94;
+  --input: 97 76 115;
+  --ring: 190 157 219;
+  --success: var(--michelin-green);
   --warning: 252 229 0;
-  --danger: 248 113 113;
-  --info: 110 160 240;
-  --chart-1: 110 160 240;
+  --danger: 255 135 143;
+  --danger-foreground: 24 16 32;
+  --info: 190 157 219;
+  --chart-1: var(--michelin-purple);
   --chart-2: 252 229 0;
-  --chart-3: 132 189 0;
-  --chart-4: 167 139 250;
-  --chart-5: 148 163 184;
-  --header: var(--michelin-dark-blue);
+  --chart-3: var(--michelin-green);
+  --chart-4: 178 143 207;
+  --chart-5: 148 136 160;
+  --header: 35 22 49;
   --header-foreground: 255 255 255;
   --shadow-color: 0 0 0;
   --shadow-strength: 0.32;
+  --action-start: 55 31 78;
+  --action-mid: 72 38 102;
+  --action-end: var(--michelin-purple);
+  --action-shadow: var(--michelin-purple);
 
   --white: 255 255 255;
   --black: 0 0 0;
   --slate-100: 241 245 249;
-  --slate-200: 226 232 240;
-  --slate-300: 203 213 225;
-  --slate-400: 160 174 196;
-  --slate-500: 120 136 160;
-  --slate-600: 90 106 130;
-  --slate-950: 5 16 38;
-  --sky-100: 224 236 255;
-  --sky-200: 190 214 250;
-  --sky-300: 150 188 245;
-  --sky-400: 110 160 240;
-  --sky-500: 86 140 230;
-  --navy-950: 5 16 38;
-  --navy-900: 10 27 58;
-  --navy-800: 14 36 74;
-  --navy-700: 22 50 98;
-  --accent-300: 253 236 77;
+  --slate-200: 229 220 238;
+  --slate-300: 206 194 218;
+  --slate-400: 178 163 193;
+  --slate-500: 151 135 168;
+  --slate-600: 117 101 135;
+  --slate-950: 24 16 32;
+  --sky-100: 239 229 248;
+  --sky-200: 216 196 235;
+  --sky-300: 190 157 219;
+  --sky-400: 151 111 188;
+  --sky-500: var(--michelin-purple);
+  --navy-950: 24 16 32;
+  --navy-900: 31 22 42;
+  --navy-800: 43 31 57;
+  --navy-700: 59 42 76;
+  --accent-300: 253 239 111;
   --accent-400: 252 229 0;
-  --accent-500: 235 212 0;
-  --emerald-100: 236 252 203;
-  --emerald-200: 210 240 150;
-  --emerald-300: 170 220 70;
-  --emerald-400: 132 189 0;
-  --amber-100: 254 249 195;
-  --amber-200: 253 240 140;
+  --accent-500: 229 207 0;
+  --emerald-100: 230 246 203;
+  --emerald-200: 202 234 155;
+  --emerald-300: 180 224 126;
+  --emerald-400: var(--michelin-green);
+  --amber-100: 255 250 204;
+  --amber-200: 255 240 145;
   --amber-300: 252 229 0;
-  --amber-400: 240 200 0;
-  --rose-100: 255 228 230;
-  --rose-200: 254 205 211;
-  --rose-300: 253 164 175;
-  --rose-400: 248 113 113;
-  --rose-500: 239 68 68;
-  --rose-950: 76 5 25;
-  --violet-300: 196 181 253;
-  --violet-400: 167 139 250;
-  --surface-sunken: 7 20 46;
+  --amber-400: 222 196 0;
+  --rose-100: 255 231 233;
+  --rose-200: 255 205 209;
+  --rose-300: 255 170 178;
+  --rose-400: 255 135 143;
+  --rose-500: 235 85 97;
+  --rose-950: 72 24 39;
+  --violet-300: 208 183 229;
+  --violet-400: 178 143 207;
+  --surface-sunken: 20 13 28;
 }
 
-/* ───────────── Executive Light: branco minimalista para reuniões e análise ───────────── */
-[data-theme="executive-light"] {
+/* ───────────── Michelin White: executive minimal ───────────── */
+[data-theme="michelin-white"] {
   color-scheme: light;
-  --background: 250 251 252;
-  --foreground: 17 24 39;
+  --background: 248 250 253;
+  --foreground: 10 28 64;
   --surface: 255 255 255;
   --surface-elevated: 255 255 255;
   --card: 255 255 255;
-  --card-foreground: 17 24 39;
+  --card-foreground: 10 28 64;
   --primary: var(--michelin-blue);
   --primary-foreground: 255 255 255;
-  --secondary: 243 245 248;
-  --secondary-foreground: 17 24 39;
+  --secondary: 233 238 247;
+  --secondary-foreground: 0 32 91;
   --accent: var(--michelin-yellow);
   --accent-foreground: 0 32 91;
-  --muted: 244 246 249;
+  --muted: 239 242 247;
   --muted-foreground: 83 86 90;
-  --border: 226 230 236;
-  --input: 214 220 228;
+  --border: 214 222 235;
+  --input: 194 205 222;
   --ring: var(--michelin-blue);
-  --success: 74 138 0;
-  --warning: 170 115 0;
-  --danger: 190 40 50;
+  --success: 49 105 13;
+  --warning: 126 86 0;
+  --danger: 181 34 47;
+  --danger-foreground: 255 255 255;
   --info: var(--michelin-blue);
   --chart-1: var(--michelin-blue);
-  --chart-2: 230 190 0;
-  --chart-3: 74 138 0;
-  --chart-4: 83 86 90;
-  --chart-5: 156 163 175;
+  --chart-2: var(--michelin-yellow);
+  --chart-3: 49 105 13;
+  --chart-4: var(--michelin-purple);
+  --chart-5: 112 124 144;
   --header: 255 255 255;
   --header-foreground: 0 32 91;
-  --shadow-color: 17 24 39;
-  --shadow-strength: 0.04;
+  --shadow-color: 0 32 91;
+  --shadow-strength: 0.06;
+  --action-start: 39 80 155;
+  --action-mid: 22 65 135;
+  --action-end: 0 32 91;
+  --action-shadow: 0 32 91;
 
-  --white: 17 24 39;
-  --black: 17 24 39;
-  --slate-100: 17 24 39;
-  --slate-200: 31 41 55;
-  --slate-300: 55 65 81;
-  --slate-400: 83 86 90;
-  --slate-500: 107 114 128;
-  --slate-600: 140 146 156;
-  --slate-950: 250 251 252;
+  --white: 0 32 91;
+  --black: 0 32 91;
+  --slate-100: 10 28 64;
+  --slate-200: 20 38 74;
+  --slate-300: 40 54 84;
+  --slate-400: 72 82 99;
+  --slate-500: 96 104 117;
+  --slate-600: 130 138 150;
+  --slate-950: 248 250 253;
   --sky-100: 0 32 91;
   --sky-200: 0 45 120;
   --sky-300: 31 70 145;
-  --sky-400: 39 80 155;
-  --sky-500: 39 80 155;
-  --navy-950: 250 251 252;
+  --sky-400: var(--michelin-blue);
+  --sky-500: 22 65 135;
+  --navy-950: 248 250 253;
   --navy-900: 255 255 255;
-  --navy-800: 243 245 248;
-  --navy-700: 226 230 236;
-  --accent-300: 252 229 0;
-  --accent-400: 252 229 0;
-  --accent-500: 240 210 0;
-  --emerald-100: 30 70 0;
-  --emerald-200: 45 95 0;
-  --emerald-300: 60 120 0;
-  --emerald-400: 74 138 0;
+  --navy-800: 233 238 247;
+  --navy-700: 214 222 235;
+  --accent-300: 252 239 110;
+  --accent-400: var(--michelin-yellow);
+  --accent-500: 232 210 0;
+  --emerald-100: 30 70 8;
+  --emerald-200: 40 88 10;
+  --emerald-300: 49 105 13;
+  --emerald-400: 62 126 22;
   --amber-100: 92 60 0;
   --amber-200: 120 80 0;
   --amber-300: 150 100 0;
-  --amber-400: 190 135 0;
+  --amber-400: 176 120 0;
   --rose-100: 110 20 30;
   --rose-200: 140 25 38;
   --rose-300: 170 32 45;
-  --rose-400: 190 40 50;
-  --rose-500: 205 48 58;
+  --rose-400: 181 34 47;
+  --rose-500: 196 43 52;
   --rose-950: 255 241 242;
-  --violet-300: 90 60 160;
-  --violet-400: 110 75 190;
-  --surface-sunken: 247 248 250;
+  --violet-300: 78 46 112;
+  --violet-400: var(--michelin-purple);
+  --surface-sunken: 241 244 249;
 }
 
 html.theme-ready body,

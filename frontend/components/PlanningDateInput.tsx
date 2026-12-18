@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { CalendarDays, ChevronLeft, ChevronRight } from "lucide-react";
 import type { CalendarioTurnos } from "@/services/api";
-import { formatPlanningDate, parsePlanningDate } from "@/utils/laborPlanning";
+import { feriadosNacionaisBrasil, formatPlanningDate, parsePlanningDate } from "@/utils/laborPlanning";
 
 type Props = {
   value: string; onChange: (value: string) => void; min?: string; max?: string;
@@ -53,6 +53,7 @@ export default function PlanningDateInput({ value, onChange, min, max, disabled,
   const days = Array.from({ length: 42 }, (_, index) => new Date(gridStart.getFullYear(), gridStart.getMonth(), gridStart.getDate() + index));
   const teams = equipes?.length ? [...new Set(equipes)] : [1, 2, 3, 4];
   const monthLabel = new Intl.DateTimeFormat("pt-BR", { month: "long", year: "numeric" }).format(visibleMonth);
+  const holidays = feriadosNacionaisBrasil(visibleMonth.getFullYear());
   function change(text: string) {
     const digits = text.replace(/\D/g, "").slice(0, 8);
     const masked = [digits.slice(0, 2), digits.slice(2, 4), digits.slice(4, 8)].filter(Boolean).join("/");
@@ -93,54 +94,60 @@ export default function PlanningDateInput({ value, onChange, min, max, disabled,
         }
         setOpen((current) => !current);
       }}
-      className="absolute inset-y-0 right-0 flex w-10 items-center justify-center text-slate-400 hover:text-sky-200 disabled:opacity-40">
+      className="absolute inset-y-0 right-0 flex w-10 items-center justify-center text-muted-foreground hover:text-primary disabled:opacity-40">
       <CalendarDays size={16} />
     </button>
     {open && <div role="dialog" aria-label={`Calendário: ${label}`}
       style={popoverPosition ?? undefined}
-      className="absolute z-50 rounded-lg border border-sky-400/20 bg-[#081729] p-3 shadow-2xl shadow-black/40">
+      className="absolute z-50 rounded-lg border border-border bg-surface-elevated p-3 text-foreground shadow-card">
       <header className="mb-3 flex items-center justify-between gap-2">
         <button type="button" aria-label="Mês anterior" onClick={() => setVisibleMonth((month) => new Date(month.getFullYear(), month.getMonth() - 1, 1))}
-          className="flex h-8 w-8 items-center justify-center rounded border border-white/10 text-slate-300 hover:bg-white/5"><ChevronLeft size={16} /></button>
+          className="flex h-8 w-8 items-center justify-center rounded border border-border text-muted-foreground hover:bg-muted"><ChevronLeft size={16} /></button>
         <div className="text-center">
-          <p className="text-sm font-semibold capitalize text-white">{monthLabel}</p>
-          <p className="text-[10px] text-slate-500">{calendario?.ano === visibleMonth.getFullYear() ? `Escala · equipes ${teams.join(", ")}` : "Sem escala cadastrada para este ano"}</p>
+          <p className="text-sm font-semibold capitalize text-foreground">{monthLabel}</p>
+          <p className="text-[10px] text-muted-foreground">{calendario?.ano === visibleMonth.getFullYear() ? `Escala · equipes ${teams.join(", ")}` : "Sem escala cadastrada para este ano"}</p>
         </div>
         <button type="button" aria-label="Próximo mês" onClick={() => setVisibleMonth((month) => new Date(month.getFullYear(), month.getMonth() + 1, 1))}
-          className="flex h-8 w-8 items-center justify-center rounded border border-white/10 text-slate-300 hover:bg-white/5"><ChevronRight size={16} /></button>
+          className="flex h-8 w-8 items-center justify-center rounded border border-border text-muted-foreground hover:bg-muted"><ChevronRight size={16} /></button>
       </header>
-      <div className="grid grid-cols-7 gap-1 text-center text-[10px] font-medium text-slate-500" aria-hidden="true">
+      <div className="grid grid-cols-7 gap-1 text-center text-[10px] font-medium text-muted-foreground" aria-hidden="true">
         {["S", "T", "Q", "Q", "S", "S", "D"].map((day, index) => <span key={`${day}-${index}`} className="py-1">{day}</span>)}
       </div>
       <div className="grid grid-cols-7 gap-1">
         {days.map((day) => {
           const iso = isoFromDate(day), inMonth = day.getMonth() === visibleMonth.getMonth();
           const shifts = calendario?.dias[iso];
+          const weekend = day.getDay() === 0 || day.getDay() === 6;
+          const holiday = inMonth && holidays.has(iso);
           const entries = teams.map((team) => ({ team, shift: shifts?.[String(team)] })).filter((entry) => entry.shift);
           const markings = [...new Set(entries.map(({ shift }) => shift?.marcacao).filter((mark): mark is string => !!mark))];
           const outOfRange = (!!min && iso < min) || (!!max && iso > max);
           const title = entries.map(({ team, shift }) => `Equipe ${team}: ${calendario?.legenda[shift!.turno] ?? shift!.turno}`)
-            .concat(markings).join(" · ");
+            .concat(markings, holiday ? ["Feriado nacional"] : []).join(" · ");
           return <button key={iso} type="button" disabled={disabled || outOfRange} title={title || undefined}
             aria-label={`${day.toLocaleDateString("pt-BR")}${title ? ` · ${title}` : ""}`}
             aria-pressed={iso === value}
             onClick={() => selectDate(day)}
             className={`relative flex min-h-10 min-w-0 flex-col items-center justify-center rounded border text-[11px] transition disabled:cursor-not-allowed disabled:opacity-25 ${
-              iso === value ? "border-sky-300 bg-sky-400/20 text-white" : inMonth ? "border-white/5 text-slate-200 hover:border-sky-400/40 hover:bg-sky-400/10" : "border-transparent text-slate-600 hover:bg-white/5"
+              iso === value ? "border-primary bg-primary text-primary-foreground"
+                : holiday ? "border-warning/50 bg-warning/10 text-warning hover:bg-warning/20"
+                  : inMonth && weekend ? "border-border bg-muted/50 text-muted-foreground hover:border-primary/40 hover:bg-muted"
+                    : inMonth ? "border-border/60 text-foreground hover:border-primary/40 hover:bg-primary/5" : "border-transparent text-muted-foreground/60 hover:bg-muted/50"
             }`}>
             <span>{day.getDate()}</span>
             <span className="flex h-2.5 items-center justify-center gap-0.5 text-[7px] leading-none">
-              {entries.map(({ team, shift }) => <span key={team} className={shift?.turno === "F" ? "text-slate-500" : shift?.turno === "X" ? "text-amber-300" : "text-sky-300"}>{shift?.turno}</span>)}
+              {entries.map(({ team, shift }) => <span key={team} className={shift?.turno === "F" ? "text-muted-foreground" : shift?.turno === "X" ? "text-warning" : "text-primary"}>{shift?.turno}</span>)}
             </span>
-            {markings.length > 0 && <span className="absolute right-1 top-1 h-1 w-1 rounded-full bg-amber-300" />}
+            {markings.length > 0 && <span className="absolute right-1 top-1 h-1 w-1 rounded-full bg-warning" />}
           </button>;
         })}
       </div>
-      {calendario && calendario.ano === visibleMonth.getFullYear() && <div className="mt-3 border-t border-white/10 pt-2">
-        <div className="flex flex-wrap gap-x-3 gap-y-1 text-[9px] text-slate-400">
-          {Object.entries(calendario.legenda).map(([code, description]) => <span key={code}><strong className="text-slate-200">{code}</strong> {description}</span>)}
+      {calendario && calendario.ano === visibleMonth.getFullYear() && <div className="mt-3 border-t border-border pt-2">
+        <div className="flex flex-wrap gap-x-3 gap-y-1 text-[9px] text-muted-foreground">
+          {Object.entries(calendario.legenda).map(([code, description]) => <span key={code}><strong className="text-foreground">{code}</strong> {description}</span>)}
+          <span className="inline-flex items-center gap-1"><i className="size-2 rounded-sm bg-warning/80" />Feriado nacional</span>
         </div>
-        <p className="mt-2 text-[9px] text-amber-200/80">Ponto âmbar indica marcação operacional no calendário.</p>
+        <p className="mt-2 text-[9px] text-warning">Ponto amarelo indica marcação operacional no calendário.</p>
       </div>}
     </div>}
   </span>;

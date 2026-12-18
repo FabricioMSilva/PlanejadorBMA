@@ -26,7 +26,7 @@ const config: Config = {
         ring: token("ring"),
         success: token("success"),
         warning: token("warning"),
-        danger: token("danger"),
+        danger: { DEFAULT: token("danger"), foreground: token("danger-foreground") },
         info: token("info"),
         header: { DEFAULT: token("header"), foreground: token("header-foreground") },
         chart: { 1: token("chart-1"), 2: token("chart-2"), 3: token("chart-3"), 4: token("chart-4"), 5: token("chart-5") },

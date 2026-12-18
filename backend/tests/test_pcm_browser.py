@@ -15,7 +15,7 @@ from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.common.action_chains import ActionChains
-from selenium.webdriver.firefox.options import Options
+from selenium.webdriver.edge.options import Options
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import Select, WebDriverWait
 
@@ -62,13 +62,13 @@ class PcmBrowserTests(unittest.TestCase):
                                 for code in self.codes]}
         self.api("/planejamento/equipe", team, "PUT")
         options = Options()
-        options.add_argument("-headless")
-        options.set_preference("browser.download.folderList", 2)
-        options.set_preference("browser.download.dir", self.directory.name)
-        options.set_preference("browser.helperApps.neverAsk.saveToDisk",
-                               "application/pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-        options.set_preference("pdfjs.disabled", True)
-        self.browser = webdriver.Firefox(options=options)
+        options.add_argument("--headless=new")
+        options.add_experimental_option("prefs", {
+            "download.default_directory": self.directory.name,
+            "download.prompt_for_download": False,
+            "plugins.always_open_pdf_externally": True,
+        })
+        self.browser = webdriver.Edge(options=options)
         self.addCleanup(self.browser.quit)
         self.browser.set_window_size(1500, 1100)
         self.wait = WebDriverWait(self.browser, 30)

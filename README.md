@@ -59,9 +59,9 @@ Abra **dois terminais**.
 
 ### Continuar em outro computador
 
-Use somente um repositório privado aprovado para este projeto. Clone o repositório e abra a pasta no VS Code. Instale Python, Node.js e Firefox; depois execute os passos de backend/frontend abaixo, ajustando o caminho para a pasta clonada.
+Use somente um repositório privado aprovado para este projeto. Clone o repositório e abra a pasta no VS Code. Instale Python, Node.js e Microsoft Edge; depois execute os passos de backend/frontend abaixo, ajustando o caminho para a pasta clonada.
 
-O repositório não transporta banco SQLite, OTs reais, equipe, planos/revisões salvos, uploads, credenciais nem perfil autenticado do Firefox. O banco vazio é criado ao iniciar a API; os dados precisam ser coletados novamente com acesso autorizado à rede/BMA/SharePoint. Para transferir dados operacionais, use o meio corporativo aprovado, fora do Git. No outro computador, o login/MFA deve ser feito novamente.
+O repositório não transporta banco SQLite, OTs reais, equipe, planos/revisões salvos, uploads, credenciais nem perfil autenticado do Edge. O banco vazio é criado ao iniciar a API; os dados precisam ser coletados novamente com acesso autorizado à rede/BMA/SharePoint. Para transferir dados operacionais, use o meio corporativo aprovado, fora do Git. No outro computador, o login/MFA deve ser feito novamente.
 
 Antes de trocar de computador, confira se o commit local também foi enviado ao remoto; um commit sem `push` não estará disponível em casa. Dependências (`.venv`, `node_modules`) e build (`.next`) são reinstalados localmente, não versionados.
 
@@ -80,7 +80,7 @@ Documentação: http://localhost:8000/docs
 
 ### Integração Selenium com o BMA
 
-O endpoint de planejamento abre o Firefox em segundo plano no **Relatório rápido** e aciona automaticamente o botão principal de login. O perfil fica em `%LOCALAPPDATA%\BMA_Automacao\FirefoxProfile` para reutilizar a sessão autorizada. Se o BMA exigir autenticação interativa ou MFA, a coleta será interrompida com um erro; senha e MFA não são lidos nem armazenados pelo aplicativo, e a autenticação não é contornada.
+O endpoint de planejamento abre o Microsoft Edge no **Relatório rápido** e usa um perfil isolado em `%LOCALAPPDATA%\BMA_Automacao\EdgeProfile`. No primeiro acesso, a janela fica visível para permitir login corporativo/MFA; senha e MFA não são lidos nem armazenados pelo aplicativo, e a autenticação não é contornada.
 
 Instale as dependências no ambiente do backend e inicie-o:
 
@@ -90,9 +90,9 @@ cd C:\Users\e062942\bma-intranet
 .\backend\.venv\Scripts\python.exe -m uvicorn main:app --app-dir backend --reload --port 8000
 ```
 
-O Selenium Manager inicia o GeckoDriver. Se o Firefox não estiver no local padrão, configure `BMA_FIREFOX_BINARY` com o caminho de `firefox.exe`; `BMA_LOGIN_TIMEOUT` altera o tempo de espera pelo login/MFA.
+Em desenvolvimento, o Selenium Manager inicia o EdgeDriver. Se o Edge não estiver no local padrão, configure `BMA_EDGE_BINARY` com o caminho de `msedge.exe`; `BMA_EDGE_PROFILE` altera o perfil isolado e `BMA_LOGIN_TIMEOUT` altera o tempo de espera pelo login/MFA.
 
-Ao sincronizar, o coletor consulta todas as páginas OSLC de `mxwo` pelo contexto autenticado do Firefox. Os setores são enviados com `maintenanceshop in [...]`; os status `CAN`, `CLOSE`, `COMP` e `HISTEDIT` são excluídos. A validação local mantém OTs de RES, não históricas e que não sejam tarefas. O payload retornado é preservado em JSON no SQLite.
+Ao sincronizar, o coletor consulta todas as páginas OSLC de `mxwo` pelo contexto autenticado do Edge. Os setores são enviados com `maintenanceshop in [...]`; os status `CAN`, `CLOSE`, `COMP` e `HISTEDIT` são excluídos. A validação local mantém OTs de RES, não históricas e que não sejam tarefas. O payload retornado é preservado em JSON no SQLite.
 
 A seleção explícita inclui instruções completas, equipamento/local, plano de trabalho (`jpnum`), PM (`pmnum`), rota, equipe, duração, horas de mão de obra e datas de acompanhamento. Inclui também `sneconstraint` (não iniciar antes), `fnlconstraint` (não terminar depois), `pmduedate` e `pmnextduedate`. Não usa `oslc.select=*`.
 
@@ -106,7 +106,7 @@ Na tabela de planejamento, **Ver** abre as instruções, dados de preparação, 
 
 A atualização de mão de obra é iniciada **somente pelo botão Atualizar mão de obra dentro do modal**. Sincronizar OTs não altera o cadastro de funcionários. O coletor consulta todas as páginas de `mxlabor` com `worksite="RES" and status="ACTIVE"`, trazendo matrícula, nome, organização, setor, local e especialidades. **Status ACTIVE do BMA não comprova vínculo empregatício nem disponibilidade por data/turno.**
 
-O snapshot de profissionais é armazenado em `mao_de_obra`. Para NF, a mesma atualização consulta a lista corporativa `NF-RES/ListaFuncionario` via REST na sessão local autenticada do Firefox. Toda pessoa presente nessa lista é considerada ativa, conforme regra operacional definida pelo usuário (a coluna Status não é usada). Se BMA ou SharePoint falhar, a atualização informa erro e preserva os snapshots anteriores. O novo cadastro BMA e a lista NF são gravados na mesma transação. `mao_de_obra_sync` registra data e quantidade.
+O snapshot de profissionais é armazenado em `mao_de_obra`. Para NF, a mesma atualização consulta a lista corporativa `NF-RES/ListaFuncionario` via REST na sessão local autenticada do Edge. Toda pessoa presente nessa lista é considerada ativa, conforme regra operacional definida pelo usuário (a coluna Status não é usada). Se BMA ou SharePoint falhar, a atualização informa erro e preserva os snapshots anteriores. O novo cadastro BMA e a lista NF são gravados na mesma transação. `mao_de_obra_sync` registra data e quantidade.
 
 O efetivo NF é a interseção entre **todo o cadastro RES/ACTIVE do BMA, sem filtro de setor de manutenção ou local**, e as pessoas vinculadas à ListaFuncionario do SharePoint NF. Matrícula e função vêm do BMA. Sem conferência inicial, não há efetivo NF liberado. Matrícula exata ou nome completo idêntico (normalizados por acentos/caixa) e únicos permitem vínculo automático; nomes abreviados não são associados por aproximação. A lista atual possui a coluna `Matr_x00ed_cula`, mas os registros inspecionados estavam sem matrícula. A seção **Conferência de ativos NF**, dentro do modal, permite confirmar e corrigir vínculos persistidos por ID SharePoint + organização/matrícula BMA, oferecendo todos os candidatos RES. Pessoas sem vínculo ou ambíguas não entram no efetivo; seus nomes são exibidos para conferência. Nenhum dado é escrito no SharePoint ou no BMA. Em seleção mista, soma-se o efetivo elegível dos demais setores, sem duplicar pessoas.
 
@@ -151,7 +151,7 @@ O modal mostra o H×H individual e o somatório por função. Configurações in
 ### Bancada integrada, confirmação e acompanhamento
 
 - Os cards PM e corretiva oferecem **Exportar Excel filtrado** (`.xlsx` real). Aplicam os filtros atuais das colunas da tabela à respectiva carteira. A API revalida o conjunto de OTs; datas têm formato Excel `DD/MM/YYYY`, e textos são gravados como texto literal, nunca como fórmulas.
-- **Atualizar BMA e gerar Excel NFE**, no Centro PCM e na bancada, inicia uma nova coleta exclusiva de `RES-TC-NF` (login/MFA no Firefox quando solicitado). Somente após sucesso baixa **Planejamento NFE.xlsx**, aba **Report**. Exporta todas as OTs abertas retornadas nessa coleta, sem filtros da tabela, tipo ou período; mantém as exclusões de status da coleta normal. A API exige o identificador da coleta concluída e verifica a quantidade e a janela de atualização, sem incluir registros antigos retidos no banco nem baixar dados anteriores em caso de falha. O plano aberto não é modificado. O formato replica as 29 colunas físicas A:AC do modelo fornecido, título na linha 2, cabeçalhos na linha 3, mesclagens e pares separados de data/hora. `Refere-se a` corresponde a `origin` (conferido em 27 OTs do BMA); `Grupo de Preparadores` corresponde a `planner` (428 correspondências entre modelo e banco). Datas usam o fuso de Brasília; horas estimadas/duração usam `[h]:mm` para não reiniciar após 24 h. A descrição longa é exportada sem marcação HTML, e textos nunca são fórmulas.
+- **Atualizar BMA e gerar Excel NFE**, no Centro PCM e na bancada, inicia uma nova coleta exclusiva de `RES-TC-NF` (login/MFA no Edge quando solicitado). Somente após sucesso baixa **Planejamento NFE.xlsx**, aba **Report**. Exporta todas as OTs abertas retornadas nessa coleta, sem filtros da tabela, tipo ou período; mantém as exclusões de status da coleta normal. A API exige o identificador da coleta concluída e verifica a quantidade e a janela de atualização, sem incluir registros antigos retidos no banco nem baixar dados anteriores em caso de falha. O plano aberto não é modificado. O formato replica as 29 colunas físicas A:AC do modelo fornecido, título na linha 2, cabeçalhos na linha 3, mesclagens e pares separados de data/hora. `Refere-se a` corresponde a `origin` (conferido em 27 OTs do BMA); `Grupo de Preparadores` corresponde a `planner` (428 correspondências entre modelo e banco). Datas usam o fuso de Brasília; horas estimadas/duração usam `[h]:mm` para não reiniciar após 24 h. A descrição longa é exportada sem marcação HTML, e textos nunca são fórmulas.
 - **Planejar PM / Planejar Corretiva** abre `/planejamento/alocacao`. Um único plano por conjunto de setores e horizonte é reutilizado; as duas carteiras compartilham a mesma capacidade. A equipe deve ter sido salva com `dias_8h` e planejador identificado.
 - A criação congela equipe, dias e carteira do snapshot local. Alterar o modal depois não modifica silenciosamente um plano existente. Indisponibilidades durante a execução são registradas na bancada; novos períodos geram planos separados. O snapshot não representa consulta em tempo real ao BMA.
 - Prepare cada OT com **duração por pessoa**, **quantidade de pessoas**, **organização/especialidade** e prioridade (1 primeiro). Somente `estdur` válido é sugerido como duração inicial. Com uma única linha BMA de mão de obra planejada, especialidade/organização e quantidade inteira válida são preenchidas; se faltar organização, só é resolvida quando há uma única organização compatível na equipe. Múltiplas especialidades ficam visíveis, sem reduzir equipes distintas a uma única função automaticamente. `laborhrs` não é tratado como duração por pessoa. Duração de 4 h com 2 pessoas equivale a 8 HH. Requisitos são locais e não alteram as estimativas originais do BMA. A bancada não exige mais checkbox de conferência de recursos; o campo legado `liberada` é preservado, mas não condiciona alocação, sugestão ou confirmação.
@@ -187,7 +187,7 @@ node --test tests\pcmDashboard.test.cjs tests\laborPlanning.test.cjs tests\workP
 npx tsc --noEmit
 ```
 
-O teste opcional `backend.tests.test_pcm_browser` usa Selenium/Firefox com os serviços em 3000/8000 (`PCM_E2E=1` e `PYTHONPATH=backend`). Ele cria somente registros com setor/identidades UUID de teste, confere Excel, arrastar, sugestão, confirmação, PDF, falta, edição manual e responsividade e remove esses registros no encerramento, sem sincronizar BMA ou SharePoint.
+O teste opcional `backend.tests.test_pcm_browser` usa Selenium/Edge com os serviços em 3000/8000 (`PCM_E2E=1` e `PYTHONPATH=backend`). Ele cria somente registros com setor/identidades UUID de teste, confere Excel, arrastar, sugestão, confirmação, PDF, falta, edição manual e responsividade e remove esses registros no encerramento, sem sincronizar BMA ou SharePoint.
 
 O calendário civil de Itatiaia enviado separadamente ainda não altera os cálculos; a política de feriados permanece a já documentada.
 

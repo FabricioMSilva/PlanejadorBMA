@@ -4,6 +4,100 @@
 @tailwind components;
 @tailwind utilities;
 
+.brand-signature {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  flex-shrink: 0;
+}
+.brand-signature-credit {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  margin-top: 8px;
+  line-height: 1;
+}
+.brand-signature-label {
+  color: rgb(var(--muted-foreground));
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+.brand-signature-name {
+  position: relative;
+  display: inline-block;
+  margin-top: 3px;
+  padding: 2px 4px 4px;
+  color: rgb(var(--foreground));
+  font-family: Impact, "Arial Black", "Segoe UI Black", sans-serif;
+  font-size: 13px;
+  font-weight: 900;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  transform: skewX(-5deg) rotate(-1deg);
+  -webkit-text-stroke: 0.35px rgb(var(--primary));
+  text-shadow:
+    1px 1px 0 rgb(var(--primary)),
+    2px 2px 0 rgb(var(--accent) / 0.7),
+    3px 3px 5px rgb(var(--shadow-color) / 0.28);
+  background: linear-gradient(90deg, rgb(var(--primary)), rgb(var(--accent)), rgb(var(--primary))) 0 100% / 200% 2px no-repeat;
+  animation: brand-name-enter 700ms cubic-bezier(0.2, 0.7, 0.2, 1) both, brand-name-flow 4s linear 900ms infinite;
+}
+.brand-signature-name::after {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  content: attr(data-text);
+  color: rgb(255 255 255);
+  text-transform: uppercase;
+  clip-path: inset(0 100% 0 0);
+  animation: brand-name-sheen 3.8s ease-in-out 1.2s infinite;
+}
+@keyframes brand-name-enter {
+  from { opacity: 0; transform: translateY(6px) scale(0.96); filter: blur(3px); }
+  to { opacity: 1; transform: translateY(0) scale(1); filter: blur(0); }
+}
+@keyframes brand-name-flow {
+  to { background-position: 200% 100%; }
+}
+@keyframes brand-name-sheen {
+  0%, 18%, 100% { clip-path: inset(0 100% 0 0); }
+  48%, 68% { clip-path: inset(0 0 0 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .brand-signature-name { animation: none; }
+  .brand-signature-name::after { display: none; }
+}
+
+@keyframes pcm-step-reveal {
+  from { opacity: 0; transform: scale(0.85); }
+  to { opacity: 1; transform: scale(1); }
+}
+.pcm-step-check { animation: pcm-step-reveal 180ms ease-out; }
+.pcm-scroll-control { display: grid; place-items: center; width: 28px; height: 36px; border: 1px solid rgb(var(--border)); border-radius: 4px; background: rgb(var(--surface)); color: rgb(var(--foreground)); transition: opacity 180ms; }
+.pcm-scroll-control:disabled { opacity: 0.25; }
+.pcm-scroll-fade { mask-image: linear-gradient(to right, black calc(100% - 24px), transparent); }
+nav[aria-label="Etapas do planejamento"] button span { transition: color 180ms, background-color 180ms, border-color 180ms; }
+.pcm-next-step-cta::before {
+  position: absolute;
+  inset: -100% auto -100% -35%;
+  z-index: 0;
+  width: 35%;
+  background: linear-gradient(110deg, transparent 20%, rgb(255 255 255 / 0.08) 45%, transparent 70%);
+  content: "";
+  pointer-events: none;
+  transform: translateX(-220%);
+  transition: transform 650ms ease;
+}
+.pcm-next-step-cta:not(:disabled):hover::before { transform: translateX(450%); }
+@media (prefers-reduced-motion: reduce) {
+  .pcm-step-check { animation: none; }
+  nav[aria-label="Etapas do planejamento"] button span { transition: none; }
+  .pcm-next-step-cta::before { transition: none; }
+}
+
 body {
   min-height: 100vh;
   background:
@@ -29,6 +123,9 @@ body {
 }
 
 @layer components {
+  html:has(.pcm-document-review) {
+    scrollbar-gutter: stable;
+  }
   .pcm-workspace {
     background: radial-gradient(ellipse at 50% 0%, rgb(var(--primary) / 0.06), transparent 60%);
   }
@@ -67,6 +164,9 @@ body {
   .pcm-panel {
     @apply min-w-0 rounded-2xl border border-border shadow-card;
     background: linear-gradient(145deg, rgb(var(--card)), rgb(var(--surface)));
+    border-color: rgb(var(--border) / 0.82);
+    box-shadow: 0 1px 0 rgb(var(--primary-foreground) / 0.42) inset,
+      0 12px 30px rgb(var(--shadow-color) / calc(var(--shadow-strength) * 1.6));
   }
   .pcm-title {
     @apply flex items-center gap-2 text-sm font-semibold text-foreground;
@@ -78,10 +178,115 @@ body {
     @apply inline-flex items-center gap-2 rounded-full border border-border bg-muted px-3 py-1.5 text-[10px] font-medium;
   }
   .pcm-small-button {
-    @apply inline-flex min-h-9 items-center justify-center gap-2 rounded-lg border border-border bg-surface px-3 py-2 text-xs font-medium text-foreground/80 transition hover:border-primary/40 hover:bg-secondary hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40;
+    @apply inline-flex min-h-9 items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold transition focus:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed;
+    color: rgb(var(--primary-foreground));
+    border-color: rgb(var(--primary-foreground) / 0.18);
+    background: linear-gradient(128deg, rgb(var(--action-start)) 0%, rgb(var(--action-mid)) 54%, rgb(var(--action-end)) 100%);
+    box-shadow: 0 5px 14px rgb(var(--action-shadow) / 0.18), 0 1px 0 rgb(var(--primary-foreground) / 0.2) inset;
+    text-shadow: 0 1px 1px rgb(var(--shadow-color) / 0.16);
+  }
+  .pcm-small-button > svg { width: 18px; height: 18px; flex-shrink: 0; }
+  .pcm-small-button:not(:disabled):hover {
+    filter: brightness(1.09);
+    transform: translateY(-1px);
+    box-shadow: 0 8px 20px rgb(var(--action-shadow) / 0.25), 0 1px 0 rgb(var(--primary-foreground) / 0.24) inset;
   }
   .pcm-primary-button {
-    @apply inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-primary bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground shadow-sm transition hover:brightness-110 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed disabled:border-border disabled:bg-muted disabled:text-muted-foreground;
+    @apply inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border px-4 py-2 text-sm font-bold transition focus:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed;
+    color: rgb(var(--primary-foreground));
+    border-color: rgb(var(--primary-foreground) / 0.2);
+    background: linear-gradient(128deg, rgb(var(--action-start)) 0%, rgb(var(--action-mid)) 54%, rgb(var(--action-end)) 100%);
+    box-shadow: 0 8px 22px rgb(var(--action-shadow) / 0.22), 0 1px 0 rgb(var(--primary-foreground) / 0.24) inset;
+    text-shadow: 0 1px 1px rgb(var(--shadow-color) / 0.18);
+  }
+  .pcm-primary-button > svg { width: 20px; height: 20px; flex-shrink: 0; }
+  .pcm-primary-button:not(:disabled):hover {
+    filter: brightness(1.1);
+    transform: translateY(-1px);
+    box-shadow: 0 12px 28px rgb(var(--action-shadow) / 0.3), 0 1px 0 rgb(var(--primary-foreground) / 0.27) inset;
+  }
+  .pcm-small-button:active,
+  .pcm-primary-button:active {
+    transform: translateY(0) scale(0.985);
+  }
+  .pcm-small-button:disabled,
+  .pcm-primary-button:disabled {
+    color: rgb(var(--muted-foreground));
+    border-color: rgb(var(--border));
+    background: rgb(var(--muted));
+    box-shadow: none;
+    opacity: 0.62;
+    text-shadow: none;
+  }
+  .pcm-danger-button {
+    @apply inline-flex min-h-9 items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold transition focus-visible:ring-2 focus-visible:ring-danger disabled:cursor-not-allowed;
+    color: rgb(var(--danger-foreground));
+    border-color: rgb(var(--danger-foreground) / 0.18);
+    background: linear-gradient(128deg, rgb(var(--danger)) 0%, rgb(var(--danger) / 0.82) 100%);
+    box-shadow: 0 5px 14px rgb(var(--danger) / 0.22);
+  }
+  :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="hidden"]):not([type="button"]):not([type="submit"]), select, textarea) {
+    border-color: rgb(var(--input));
+    border-radius: 0.75rem;
+    background-color: rgb(var(--surface-elevated));
+    color: rgb(var(--foreground));
+    box-shadow: 0 1px 2px rgb(var(--shadow-color) / 0.06) inset;
+    transition: border-color 160ms ease, box-shadow 160ms ease, background-color 180ms ease;
+  }
+  :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="hidden"]):not([type="button"]):not([type="submit"]), select, textarea)::placeholder {
+    color: rgb(var(--muted-foreground) / 0.78);
+  }
+  :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="hidden"]):not([type="button"]):not([type="submit"]), select, textarea):focus-visible {
+    border-color: rgb(var(--ring));
+    outline: none;
+    box-shadow: 0 0 0 3px rgb(var(--ring) / 0.16), 0 1px 2px rgb(var(--shadow-color) / 0.06) inset;
+  }
+  input[role="combobox"] {
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  input[type="checkbox"], input[type="radio"] { accent-color: rgb(var(--primary)); }
+  select option {
+    background: rgb(var(--surface-elevated));
+    color: rgb(var(--foreground));
+  }
+  [role="listbox"] {
+    border-color: rgb(var(--border) / 0.92);
+    border-radius: 0.85rem;
+    background: rgb(var(--surface-elevated));
+    box-shadow: 0 16px 38px rgb(var(--shadow-color) / 0.22);
+  }
+  [role="listbox"] [role="option"] > button {
+    border-radius: 0.65rem;
+    transition: background-color 140ms ease, color 140ms ease, transform 140ms ease;
+  }
+  [role="listbox"] [role="option"][aria-selected="true"] > button {
+    background: rgb(var(--primary) / 0.12);
+    box-shadow: inset 3px 0 0 rgb(var(--primary));
+  }
+  [role="dialog"][aria-label^="Calendário"] {
+    border-color: rgb(var(--border));
+    border-radius: 1rem;
+    background: rgb(var(--surface-elevated));
+    color: rgb(var(--foreground));
+    box-shadow: 0 20px 50px rgb(var(--shadow-color) / 0.28);
+  }
+  [role="dialog"][aria-label^="Calendário"] button:not([aria-pressed]) {
+    border-color: rgb(var(--border));
+    color: rgb(var(--foreground));
+    transition: border-color 140ms ease, background-color 140ms ease, transform 140ms ease;
+  }
+  [role="dialog"][aria-label^="Calendário"] button:not([aria-pressed]):hover {
+    border-color: rgb(var(--primary) / 0.45);
+    background: rgb(var(--primary) / 0.1);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .pcm-small-button:not(:disabled):hover,
+    .pcm-primary-button:not(:disabled):hover,
+    .pcm-small-button:active,
+    .pcm-primary-button:active { transform: none; }
   }
   /* Campos escuros fixos das telas antigas passam a seguir a superfície do tema. */
   .bg-\[\#081729\], .bg-\[\#0b1a2e\], .bg-\[\#10243b\] {
@@ -91,11 +296,38 @@ body {
     background-color: rgb(var(--surface-elevated)) !important;
   }
   /* Amarelo como cor de texto não tem contraste em fundo claro; nos temas claros o texto de destaque vira azul. */
-  html:not([data-theme="command-center"]) .text-accent-300,
-  html:not([data-theme="command-center"]) .text-accent-400,
-  html:not([data-theme="command-center"]) .text-accent-500 {
+  html:not([data-theme="michelin-purple"]) .text-accent-300,
+  html:not([data-theme="michelin-purple"]) .text-accent-400,
+  html:not([data-theme="michelin-purple"]) .text-accent-500 {
     color: rgb(var(--primary));
   }
+}
+
+.pcm-operational-ticker__viewport { overflow: hidden; }
+.pcm-operational-ticker__track {
+  display: flex;
+  width: max-content;
+  animation: pcm-operational-ticker-scroll 36s linear infinite;
+}
+.pcm-operational-ticker__sequence {
+  display: flex;
+  min-width: 100vw;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-around;
+}
+.pcm-operational-ticker:hover .pcm-operational-ticker__track,
+.pcm-operational-ticker:focus-within .pcm-operational-ticker__track { animation-play-state: paused; }
+
+@keyframes pcm-operational-ticker-scroll {
+  to { transform: translateX(-50%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pcm-operational-ticker__viewport { overflow-x: auto; }
+  .pcm-operational-ticker__track { animation: none; }
+  .pcm-operational-ticker__sequence { justify-content: flex-start; }
+  .pcm-operational-ticker__copy { display: none; }
 }
 
 @keyframes pcm-activity-enter {

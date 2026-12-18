@@ -24,11 +24,18 @@ from models.database import (
     equipe_padrao,
     conferencia_nf,
     salvar_vinculo_nf,
+    remover_vinculo_nf as remover_vinculo_nf_db,
+    reconcile_ordens_trabalho,
+    upsert_ordens_trabalho_databricks,
     salvar_equipe_nomeada,
+    excluir_equipe_nomeada,
+    limpar_ordens_trabalho,
 )
 from services.BMAService import BMAConfigurationError, BMAService, BMAServiceError
 from services.log_service import listar_logs, registrar_log
 from services.labor_planning import PlanejamentoEquipe, calcular_equipe, calendario_turnos
+
+from services.databricks_workorders import databricks_status, listar_ordens_databricks
 
 router = APIRouter()
 bma_service = BMAService()
@@ -50,7 +57,7 @@ def gravar_equipe(payload: PlanejamentoEquipe):
     try:
         if not payload.planejador.strip():
             raise ValueError("Informe o nome/matrícula do planejador.")
-        summary = calcular_equipe(payload, listar_mao_de_obra(payload.setores))
+        summary = calcular_equipe(payload, listar_mao_de_obra(None))
         data = payload.model_dump(mode="json")
         salvar_equipe(data)
         return {"planejamento": data, "resumo": summary}
@@ -79,9 +86,24 @@ def gravar_equipe_nomeada(payload: EquipeNomeadaPayload):
     try:
         if not payload.planejamento.planejador.strip():
             raise ValueError("Informe o nome/matrícula do planejador.")
-        calcular_equipe(payload.planejamento, listar_mao_de_obra(payload.planejamento.setores))
+        calcular_equipe(payload.planejamento, listar_mao_de_obra(None))
         data = payload.planejamento.model_dump(mode="json")
         return salvar_equipe_nomeada(data, payload.nome, persistir_atual=payload.persistir_atual)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class ExcluirEquipeNomeadaPayload(BaseModel):
+    nome: str = Field(min_length=1, max_length=80)
+    setores: list[str] = Field(min_length=1, max_length=28)
+
+
+@router.delete("/planejamento/equipes-salvas")
+def remover_equipe_nomeada(payload: ExcluirEquipeNomeadaPayload):
+    try:
+        if not excluir_equipe_nomeada(payload.setores, payload.nome):
+            raise HTTPException(status_code=404, detail="Equipe salva não encontrada.")
+        return {"deleted": True}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -98,7 +120,7 @@ def carregar_padrao(planejador: str = Query(min_length=1, max_length=120),
 @router.put("/planejamento/equipe-padrao")
 def gravar_padrao(payload: PlanejamentoEquipe):
     try:
-        calcular_equipe(payload, listar_mao_de_obra(payload.setores))
+        calcular_equipe(payload, listar_mao_de_obra(None))
         data = payload.model_dump(mode="json")
         for member in data["executantes"]:
             member.update(ausencias=[], ajustes_datas={}, ajuste_horas=0)
@@ -130,11 +152,23 @@ def gravar_vinculo_nf(payload: VinculoNfPayload):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+class DesvinculoNfPayload(BaseModel):
+    setores: list[str] = Field(min_length=1, max_length=28)
+    sharepoint_id: int = Field(gt=0)
+
+
+@router.delete("/planejamento/vinculos-nf")
+def desvincular_nf(payload: DesvinculoNfPayload):
+    remover_vinculo_nf_db(payload.sharepoint_id)
+    return conferencia_nf(payload.setores)
+
+
 class SincronizarOtsPayload(BaseModel):
     setores: list[str] = Field(min_length=1, max_length=28)
+    fontes: list[str] = Field(default_factory=lambda: ["databricks"])
 
 
-def _executar_sincronizacao(job_id: str, setores: list[str]) -> None:
+def _executar_sincronizacao(job_id: str, setores: list[str], fontes: list[str]) -> None:
     def report(stage: str, message: str, page: int | None, orders: int | None) -> None:
         atualizar_sincronizacao(
             job_id,
@@ -147,17 +181,56 @@ def _executar_sincronizacao(job_id: str, setores: list[str]) -> None:
 
     try:
         existing_orders = listar_ordens_trabalho(setores)
-        records = bma_service.listar_ots_por_setor(
-            setores, progress=report, existing_orders=existing_orders,
-        )
+        normalized_sources = {fonte.strip().lower() for fonte in fontes if fonte.strip()}
+        if not normalized_sources:
+            normalized_sources = {"databricks"}
+        source = " + ".join("Databricks" if item == "databricks" else "Selenium/BMA" for item in sorted(normalized_sources))
+        planning_statuses = ["PREPARED", "WSCH", "WFSCH"]
+        planning_worktypes = ["E", "I", "S"]
+        records = []
+        databricks_records = []
+        if "databricks" in normalized_sources:
+            databricks_records = listar_ordens_databricks(setores, planning_statuses, planning_worktypes)
+            records = databricks_records
+        if "selenium" in normalized_sources:
+            selenium_records = bma_service.listar_ots_por_setor(
+                setores, progress=report, existing_orders=existing_orders,
+            )
+            if records:
+                merged = {str(item.get("wonum", "")).strip().upper(): item for item in records if str(item.get("wonum", "")).strip()}
+                merged.update({str(item.get("wonum", "")).strip().upper(): item for item in selenium_records if str(item.get("wonum", "")).strip()})
+                records = list(merged.values())
+            else:
+                records = selenium_records
+        if records:
+            filtered_records = []
+            seen_wonums = set()
+            for record in records:
+                wonum = str(record.get("wonum", "")).strip().upper()
+                status = str(record.get("status", "")).strip().upper()
+                worktype = str(record.get("dados", {}).get("worktype") or record.get("worktype") or "").strip().upper()
+                if status not in planning_statuses or worktype not in planning_worktypes:
+                    continue
+                if not wonum or wonum in seen_wonums:
+                    continue
+                seen_wonums.add(wonum)
+                filtered_records.append(record)
+            records = filtered_records
+        if not records:
+            source = " + ".join("Databricks" if item == "databricks" else "Selenium/BMA" for item in sorted(normalized_sources))
+            report("concluido", f"Consulta concluída sem registros: {source}.", None, 0)
+        else:
+            report("concluido", f"Consulta concluída via {source}.", None, len(records))
         atualizar_sincronizacao(
             job_id,
             status="saving",
             etapa="sqlite",
-            mensagem=f"Gravando {len(records)} OT(s) no SQLite. A mão de obra é atualizada somente no modal.",
+            mensagem=f"Gravando {len(records)} OT(s) do {source} no SQLite. A mão de obra é atualizada somente no modal.",
             ots=len(records),
         )
         saved = upsert_ordens_trabalho(records, setores)
+        removed = reconcile_ordens_trabalho(records, setores)
+        databricks_saved = upsert_ordens_trabalho_databricks(databricks_records, setores) if databricks_records else upsert_ordens_trabalho_databricks([], setores) if "databricks" in normalized_sources else 0
     except Exception as exc:
         message = str(exc) or "Falha não identificada durante a sincronização."
         atualizar_sincronizacao(
@@ -172,7 +245,8 @@ def _executar_sincronizacao(job_id: str, setores: list[str]) -> None:
         return
 
     message = (
-        f"Sincronização concluída: {saved} OT(s) de {len(setores)} setor(es)."
+        f"Sincronização concluída via {source}: {saved} OT(s) atualizada(s) ou nova(s), "
+        f"{removed} OT(s) ativa(s) retirada(s) por não aparecerem mais na fonte, em {len(setores)} setor(es)."
     )
     atualizar_sincronizacao(
         job_id,
@@ -229,6 +303,11 @@ def health():
     return {"status": "online", "sistema": "RoboMario"}
 
 
+@router.get("/databricks/status")
+def status_databricks():
+    return databricks_status()
+
+
 @router.post("/planejamento/sincronizar", status_code=202)
 def sincronizar_ordens_trabalho(
     payload: SincronizarOtsPayload,
@@ -236,7 +315,7 @@ def sincronizar_ordens_trabalho(
 ):
     job_id = uuid4().hex
     criar_sincronizacao(job_id, payload.setores)
-    background_tasks.add_task(_executar_sincronizacao, job_id, payload.setores)
+    background_tasks.add_task(_executar_sincronizacao, job_id, payload.setores, payload.fontes)
     return {"job_id": job_id}
 
 
@@ -248,6 +327,12 @@ def obter_progresso_sincronizacao(job_id: str):
     return sync
 
 
+@router.delete("/planejamento/ots")
+def limpar_ot_local(payload: SincronizarOtsPayload):
+    removed = limpar_ordens_trabalho(payload.setores)
+    return {"removed": removed, "setores": payload.setores}
+
+
 @router.get("/planejamento/sincronizacao/ultima")
 def obter_ultima_execucao_sincronizacao():
     return obter_ultima_sincronizacao()
@@ -257,8 +342,49 @@ def obter_ultima_execucao_sincronizacao():
 def listar_ots_planejamento(
     setor: list[str] = Query(min_length=1, max_length=28),
     status: list[str] | None = Query(default=None),
+    worktype: list[str] | None = Query(default=None),
 ):
-    return listar_ordens_trabalho(setor, status)
+    try:
+        databricks_orders = listar_ordens_databricks(setor, status, worktype)
+        if databricks_orders:
+            local_orders = listar_ordens_trabalho(setor, status)
+            local_by_key = {
+                f"{str(order.get('siteid', 'RES')).strip().upper()}|{str(order.get('wonum', '')).strip().upper()}": order
+                for order in local_orders
+            }
+            enriched = []
+            for order in databricks_orders:
+                dados = order.get("dados") if isinstance(order.get("dados"), dict) else {}
+                key = f"{str(order.get('siteid', 'RES')).strip().upper()}|{str(order.get('wonum', '')).strip().upper()}"
+                local = local_by_key.get(key)
+                if not local:
+                    enriched.append(order)
+                    continue
+                local_dados = local.get("dados") if isinstance(local.get("dados"), dict) else {}
+                merged = dict(order)
+                merged["planning_status"] = local.get("planning_status")
+                merged_dados = dict(dados)
+                for field in ("schedstart", "schedfinish", "dados_adicionais", "wplabor", "wplabor_origem", "wplabor_lido_em"):
+                    if local_dados.get(field) not in (None, "", []):
+                        merged[field] = local_dados[field]
+                        if field in ("schedstart", "schedfinish"):
+                            nested_key = "Scheduled_Start_Date" if field == "schedstart" else "Scheduled_Finish_Date"
+                            merged_dados[nested_key] = local_dados[field]
+                if isinstance(local_dados.get("dados_adicionais"), dict):
+                    merged_dados_adicionais = dict(merged_dados.get("dados_adicionais", {}) or {})
+                    merged_dados_adicionais.update(local_dados["dados_adicionais"])
+                    merged_dados["dados_adicionais"] = merged_dados_adicionais
+                    merged["dados_adicionais"] = merged_dados_adicionais
+                merged["dados"] = merged_dados
+                enriched.append(merged)
+            return enriched
+    except Exception:
+        pass
+    records = listar_ordens_trabalho(setor, status)
+    if worktype:
+        types = {item.strip().upper() for item in worktype if item.strip()}
+        records = [record for record in records if str(record.get("dados", {}).get("worktype") or "").strip().upper() in types]
+    return records
 
 
 @router.get("/planejamento/ots/alteracoes")
@@ -298,7 +424,7 @@ def dashboard():
 
 
 @router.get("/planejamento/mao-de-obra")
-def obter_mao_de_obra(setor: list[str] = Query(min_length=1, max_length=28)):
+def obter_mao_de_obra(setor: list[str] | None = Query(default=None, max_length=28)):
     return listar_mao_de_obra(setor)
 
 

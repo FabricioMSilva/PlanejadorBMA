@@ -30,20 +30,37 @@ export type OrderFilters = {
 export const emptyFilters: OrderFilters = { text: {}, select: {} };
 
 export function planningStatus(order: OrdemTrabalho): "Planejada" | "Parcial" | "Não planejada" | "Não verificada" {
-  const storedStatus = order.planning_status ?? order.dados.planning_status;
-  if (["Planejada", "Parcial", "Não planejada", "Não verificada"].includes(String(storedStatus)))
-    return String(storedStatus) as ReturnType<typeof planningStatus>;
-  const hasLead = !!cellText(order, "lead").trim();
+  const dados = order.dados && typeof order.dados === "object" ? order.dados : {};
+  const status = String(order.status || cellText(order, "status")).trim().toUpperCase();
   const hasScheduledStart = !!cellText(order, "schedstart").trim();
-  if (hasLead && hasScheduledStart) return "Planejada";
-  if (hasLead || hasScheduledStart) return "Parcial";
-  const leadKnown = Object.prototype.hasOwnProperty.call(order.dados, "lead")
-    || (order.lead !== undefined && order.lead !== null);
-  return leadKnown ? "Não planejada" : "Não verificada";
+  const nested = dados.dados_adicionais && typeof dados.dados_adicionais === "object"
+    ? dados.dados_adicionais as Record<string, unknown>
+    : {};
+  const sources: unknown[] = [nested.atribuicoes, dados.atribuicoes, dados.wplabor];
+  let hasLabor = false;
+  for (const source of sources) {
+    if (!Array.isArray(source)) continue;
+    for (const item of source) {
+      if (!item || typeof item !== "object") continue;
+      const row = item as Record<string, unknown>;
+      const labor = String(row.laborcode ?? row.labor_code ?? row.matricula ?? row["mao de obra"] ?? row["mão de obra"] ?? "").trim();
+      const assignmentStatus = String(row.assignment_status ?? row.status_atribuicao ?? "").trim().toUpperCase();
+      if (labor && !["UNASSIGNED", "WAITASGN", "NOT_ASSIGNED", "NOT ASSIGNED"].includes(assignmentStatus)) {
+        hasLabor = true;
+        break;
+      }
+    }
+    if (hasLabor) break;
+  }
+  if (status === "PREPARED" && hasScheduledStart && hasLabor) return "Planejada";
+  if (hasScheduledStart || hasLabor) return "Parcial";
+  const leadKnown = !!cellText(order, "lead").trim()
+    || !!(typeof order.lead === "string" ? order.lead.trim() : "");
+  return leadKnown ? "Parcial" : "Não verificada";
 }
 
 export function hasExistingPlanningInfo(order: OrdemTrabalho): boolean {
-  return planningStatus(order) !== "Não planejada";
+  return ["Planejada", "Parcial"].includes(planningStatus(order));
 }
 
 export function countActiveFilters(filters: OrderFilters): number {
@@ -66,6 +83,11 @@ export function cellText(order: OrdemTrabalho, key: string): string {
 
 export function getWorkType(order: OrdemTrabalho): string {
   return cellText(order, "worktype").trim().toUpperCase();
+}
+
+export function isSelectionStatusAllowed(order: OrdemTrabalho): boolean {
+  const status = String(order.status || cellText(order, "status")).trim().toUpperCase();
+  return ["WFSCH", "WSCH", "PREPARED"].includes(status);
 }
 
 export function isCorrectiveAvailable(order: OrdemTrabalho): boolean {

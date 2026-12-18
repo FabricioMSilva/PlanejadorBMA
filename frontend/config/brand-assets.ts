@@ -6,12 +6,14 @@
 export type BrandAsset = { src: string; width: number; height: number; alt: string };
 
 export const BRAND_ASSETS = {
-  nfeIcon: { src: "/assets/brand/nfe-icon.png", width: 1254, height: 1254, alt: "Planning & Scheduling NFE" },
-  planningLogo: { src: "/assets/brand/planning-nfe-logo.png", width: 1536, height: 1024, alt: "Planning & Scheduling NFE Digital" },
+  nfeIcon: { src: "/assets/brand/logomichelin-3.png",  width: 1536, height: 1024,alt: "Planning & Scheduling NFE" },
+  planningLogo: { src: "/assets/brand/logomichelin-3.png", width: 1536, height: 1024, alt: "Planning & Scheduling NFE Digital" },
 } satisfies Record<string, BrandAsset | null>;
 
 export const APP_BRAND = {
   name: "Planning & Scheduling Michelin",
   subtitle: "Planejamento e Programação da Manutenção",
   context: "NFE",
+  developer: "Fabricio Silva",
+  developerRole: "Desenvolvedor",
 } as const;

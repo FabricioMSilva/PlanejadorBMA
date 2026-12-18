@@ -1,19 +1,21 @@
 from collections import defaultdict
-from datetime import date
+from datetime import date, datetime
 from io import BytesIO
 from math import ceil
 from pathlib import Path
 import re
+import unicodedata
 from xml.sax.saxutils import escape
 
 from reportlab.graphics.shapes import Circle, Drawing, Group, Line, PolyLine, Rect, String, Wedge
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER
-from reportlab.lib.pagesizes import A4
+from reportlab.lib.pagesizes import A3, A4, landscape
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import (
     KeepTogether, LongTable, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle,
 )
+from reportlab.pdfgen.canvas import Canvas
 
 from services.pcm_planning import mode_for, order_key, text
 from utils.runtime_paths import resource_root
@@ -262,7 +264,7 @@ def render_schedule(doc):
     # Platypus adds 6 pt of frame padding; keep the visible content on the 24 pt grid.
     pdf = SimpleDocTemplate(
         output, pagesize=A4, leftMargin=18, rightMargin=18, topMargin=92, bottomMargin=45,
-        title=f"Planejamento semanal - revisão {doc['revisao']}", author="Centro PCM",
+        title=f"Planejamento semanal - revisão {doc['revisao']}", author="Fabricio Silva - Desenvolvedor",
     )
     width = A4[0] - 48
     data = summary(doc)
@@ -327,6 +329,7 @@ def render_schedule(doc):
         canvas.setFillColor(BLUE)
         canvas.setFont("Helvetica-Bold", 7)
         canvas.drawString(24, 23, "SEGURANÇA  •  PESSOAS  •  RESULTADOS")
+        canvas.drawRightString(w - 24, 12, "Desenvolvido por Fabricio Silva")
         canvas.setFont("Helvetica", 6)
         canvas.setFillColor(MUTED)
         canvas.drawRightString(w - 24, 23, f"Centro PCM | Revisão {doc['revisao']} | Página {document.page}")
@@ -425,4 +428,528 @@ def render_schedule(doc):
             rows.append([p(formatted_day(item["dia"])), p(people[item["executante"]]), p(item["motivo"])])
         content.append(table(rows, [75, 170, width - 245]))
     pdf.build(content, onFirstPage=page, onLaterPages=page)
+    return output.getvalue()
+
+
+class NumberedCanvas(Canvas):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._page_states = []
+
+    def showPage(self):
+        self._page_states.append(dict(self.__dict__))
+        self._startPage()
+
+    def save(self):
+        page_count = len(self._page_states)
+        for page_number, state in enumerate(self._page_states, start=1):
+            self.__dict__.update(state)
+            self.setFillColor(MUTED)
+            self.setFont("Helvetica", 6)
+            self.drawRightString(A4[0] - 24, 8, f"Página {page_number} de {page_count}")
+            Canvas.showPage(self)
+        Canvas.save(self)
+
+
+def render_person_schedule(doc):
+    from services.pcm_capacity import overloaded_blocks, weekly_totals
+
+    person = doc["pessoas"][0]
+    person_id = person["id"]
+    orders = {order_key(order): order for order in doc["ordens"]}
+    blocks = [block for block in doc["blocos"] if person_id in block["executantes"]]
+    by_day = defaultdict(list)
+    load_by_day = defaultdict(float)
+    order_keys = set()
+    for block in blocks:
+        by_day[block["dia"]].append(block)
+        load_by_day[block["dia"]] += block["horas"]
+        order_keys.add(block["ot"])
+
+    unavailable = {(item["executante"], item["dia"]) for item in doc["indisponibilidades"]}
+    extras_by_day = defaultdict(float)
+    for item in doc.get("horas_extras", []):
+        if item["executante"] == person_id:
+            extras_by_day[item["dia"]] += item["horas"]
+    start = date.fromisoformat(doc["inicio"])
+    end = date.fromisoformat(doc["fim"])
+    days = [(start.fromordinal(value).isoformat()) for value in range(start.toordinal(), end.toordinal() + 1)]
+    capacity_by_day = {
+        day: (8 if day in person["dias"] and (person_id, day) not in unavailable else 0)
+        + extras_by_day[day]
+        for day in days
+    }
+    capacity = sum(capacity_by_day.values())
+    load = sum(load_by_day.values())
+    occupancy = load / capacity * 100 if capacity else 0
+    overloaded = overloaded_blocks(doc)
+    has_activities = bool(blocks)
+    generated = datetime.now().astimezone()
+
+    def clean(value, fallback="Não informado"):
+        text_value = str(value or "").strip()
+        return text_value if text_value and text_value.lower() not in {"none", "null", "undefined"} else fallback
+
+    def paragraph(value, style="body"):
+        return Paragraph(escape(clean(value)).replace("\n", "<br/>"), styles[style])
+
+    output = BytesIO()
+    pdf = SimpleDocTemplate(output, pagesize=A4, leftMargin=24, rightMargin=24,
+                            topMargin=100, bottomMargin=48,
+                            title=f"Cronograma individual - {clean(person.get('nome'))}",
+                            author="Fabricio Silva - Desenvolvedor")
+    width = A4[0] - 48
+    styles = {
+        "body": ParagraphStyle("person_body", fontName="Helvetica", fontSize=7, leading=9,
+                                textColor=INK, splitLongWords=True),
+        "small": ParagraphStyle("person_small", fontName="Helvetica", fontSize=6, leading=8,
+                                 textColor=MUTED, splitLongWords=True),
+        "head": ParagraphStyle("person_head", fontName="Helvetica-Bold", fontSize=6.2, leading=7.4,
+                                textColor=colors.white, splitLongWords=True),
+        "title": ParagraphStyle("person_title", fontName="Helvetica-Bold", fontSize=10, leading=13,
+                                 textColor=BLUE, spaceAfter=5),
+        "day": ParagraphStyle("person_day", fontName="Helvetica-Bold", fontSize=8, leading=10,
+                               textColor=NAVY),
+        "metric": ParagraphStyle("person_metric", fontName="Helvetica-Bold", fontSize=13, leading=16,
+                                  textColor=BLUE, alignment=TA_CENTER),
+        "label": ParagraphStyle("person_label", fontName="Helvetica-Bold", fontSize=6, leading=8,
+                                textColor=MUTED),
+        "muted": ParagraphStyle("person_muted", fontName="Helvetica", fontSize=7, leading=9,
+                                 textColor=MUTED),
+    }
+
+    def header(canvas, document):
+        canvas.saveState()
+        page_width, page_height = A4
+        canvas.setFillColor(NAVY)
+        canvas.rect(0, page_height - 82, page_width, 82, fill=1, stroke=0)
+        canvas.setFillColor(colors.HexColor("#F7F9FC"))
+        canvas.rect(0, page_height - 82, 195, 82, fill=1, stroke=0)
+        canvas.drawImage(str(BRAND_IMAGE), 8, page_height - 76, width=180, height=68,
+                         mask="auto", preserveAspectRatio=True, anchor="c")
+        canvas.setStrokeColor(colors.HexColor("#7F9DC4"))
+        canvas.line(205, page_height - 12, 205, page_height - 70)
+        canvas.setFillColor(YELLOW)
+        canvas.setFont("Helvetica-Bold", 10)
+        canvas.drawString(217, page_height - 28, "CRONOGRAMA INDIVIDUAL DE MANUTENÇÃO")
+        canvas.setFillColor(colors.white)
+        canvas.setFont("Helvetica", 8)
+        canvas.drawString(217, page_height - 45, "Planejamento do executante")
+        canvas.setFont("Helvetica-Bold", 7)
+        canvas.drawString(217, page_height - 64, clean(person.get("nome")))
+        canvas.setStrokeColor(colors.HexColor("#CCD9EA"))
+        canvas.line(24, 39, page_width - 24, 39)
+        canvas.setFillColor(BLUE)
+        canvas.setFont("Helvetica-Bold", 6)
+        canvas.drawString(24, 28, "Gerado pelo MEGAZORD - Planning & Scheduling")
+        canvas.drawRightString(page_width - 24, 28, "Desenvolvido por Fabricio Silva")
+        canvas.setFont("Helvetica", 5.7)
+        canvas.setFillColor(MUTED)
+        canvas.drawString(24, 17, f"{clean(person.get('nome'))} | {formatted_day(doc['inicio'])} a {formatted_day(doc['fim'])}")
+        canvas.drawString(24, 8, f"Gerado em {generated.strftime('%d/%m/%Y às %H:%M')} | Revisão {doc['revisao']}")
+        canvas.restoreState()
+
+    content = [paragraph("IDENTIFICAÇÃO DO EXECUTANTE", "title")]
+    team_member = next((member for member in doc.get("equipe", {}).get("executantes", [])
+                        if f"{member.get('orgid')}:{member.get('matricula')}" == person_id), {})
+    team_number = team_member.get("equipe")
+    identity = [
+        ("EXECUTANTE", clean(person.get("nome"))),
+        ("MATRÍCULA", clean(person.get("matricula"))),
+        ("FUNÇÃO", clean(person.get("funcao_descricao") or person.get("funcao"))),
+        ("EQUIPE", f"Equipe {team_number}" if team_number else "Não informada"),
+        ("SETOR / LOCAL", clean(" · ".join(doc.get("setores", [])))),
+        ("PERÍODO DO PLANEJAMENTO", f"{formatted_day(doc['inicio'])} a {formatted_day(doc['fim'])}"),
+        ("HORIZONTE", f"{(end - start).days + 1} dias · {formatted_day(doc['inicio'])} a {formatted_day(doc['fim'])}"),
+        ("REVISÃO / SITUAÇÃO", f"{doc['revisao']} · {clean(doc.get('status'))}"),
+    ]
+    identity_rows = []
+    for index in range(0, len(identity), 2):
+        left, right = identity[index:index + 2]
+        identity_rows.append([
+            [paragraph(left[0], "label"), paragraph(left[1])],
+            [paragraph(right[0], "label"), paragraph(right[1])],
+        ])
+    identity_table = Table(identity_rows, colWidths=[width * .5, width * .5], hAlign="LEFT")
+    identity_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F3F7FC")),
+        ("BOX", (0, 0), (-1, -1), .6, colors.HexColor("#D4E0F1")),
+        ("INNERGRID", (0, 0), (-1, -1), .35, colors.HexColor("#D4E0F1")),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8), ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+        ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    content.extend([identity_table, Spacer(1, 10), paragraph("INDICADORES INDIVIDUAIS", "title")])
+
+    if not has_activities:
+        indicator_color = MUTED
+    elif occupancy > 100:
+        indicator_color = RED
+    elif occupancy >= 80:
+        indicator_color = BLUE
+    else:
+        indicator_color = GREEN
+    metrics = [
+        (len(order_keys), "OTs atribuídas"),
+        (f"{number(load)} h", "Carga individual"),
+        (f"{number(capacity)} h", "Capacidade no período"),
+        (f"{number(capacity - load)} h", "Saldo disponível"),
+        (len(load_by_day), "Dias programados"),
+        (f"{number(occupancy)}%" if capacity else "—", "Ocupação individual"),
+    ]
+    metric_cells = []
+    for value, label in metrics:
+        value_style = ParagraphStyle(f"metric_{label}", parent=styles["metric"], textColor=indicator_color)
+        metric_cells.append([Paragraph(escape(str(value)), value_style), paragraph(label, "small")])
+    metric_table = Table([metric_cells[:3], metric_cells[3:]], colWidths=[width / 3] * 3, hAlign="LEFT")
+    metric_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F3F7FC")),
+        ("BOX", (0, 0), (-1, -1), .5, colors.HexColor("#D4E0F1")),
+        ("INNERGRID", (0, 0), (-1, -1), .35, colors.HexColor("#D4E0F1")),
+        ("ALIGN", (0, 0), (-1, -1), "CENTER"), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    content.extend([metric_table, Spacer(1, 10),
+                    paragraph("Programação por dia, sem horário definido", "muted"), Spacer(1, 5),
+                    paragraph("CRONOGRAMA POR DIA", "title")])
+
+    weekdays = ("SEGUNDA-FEIRA", "TERÇA-FEIRA", "QUARTA-FEIRA", "QUINTA-FEIRA",
+                "SEXTA-FEIRA", "SÁBADO", "DOMINGO")
+    status_label = "Confirmado" if doc.get("status") == "confirmado" else "Rascunho"
+    for day in days:
+        day_blocks = sorted(by_day.get(day, []), key=lambda block: block.get("ot", ""))
+        day_capacity = capacity_by_day[day]
+        day_load = load_by_day[day]
+        day_occupancy = day_load / day_capacity * 100 if day_capacity else 0
+        day_title = f"{weekdays[date.fromisoformat(day).weekday()]} | {formatted_day(day)}"
+        day_content = [paragraph(day_title, "day"),
+                       paragraph(f"Carga do dia: {number(day_load)} h   ·   Capacidade do dia: {number(day_capacity)} h   ·   Ocupação do dia: {number(day_occupancy)}%" if day_capacity else f"Carga do dia: {number(day_load)} h   ·   Capacidade do dia: 0 h   ·   Ocupação do dia: —", "small")]
+        if not day_blocks:
+            empty = Table([[paragraph("Nenhuma atividade programada", "muted")]], colWidths=[width])
+            empty.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F3F4F6")),
+                                       ("BOX", (0, 0), (-1, -1), .4, colors.HexColor("#D1D5DB")),
+                                       ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                                       ("TOPPADDING", (0, 0), (-1, -1), 5),
+                                       ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
+            day_content.append(empty)
+        else:
+            rows = [[paragraph(label, "head") for label in (
+                "Dia", "OT", "Tipo", "Local", "Descrição", "Duração individual", "Equipe", "Data-limite", "Status",
+            )]]
+            for block in day_blocks:
+                order = orders.get(block["ot"], {})
+                names = doc.get("pessoa_nomes", {item["id"]: item["nome"] for item in doc["pessoas"]})
+                members = [clean(names.get(member_id)) for member_id in block["executantes"]]
+                work_type = text(order, "worktype")
+                priority = text(order, "wopriority") or text(order, "priority")
+                equipment = text(order, "assetnum")
+                description = text(order, "description")
+                rows.append([
+                    paragraph(formatted_day(block["dia"])),
+                    paragraph(text(order, "wonum")),
+                    paragraph(f"{work_type or 'Não informado'}\nPrioridade: {priority}" if priority else work_type or "Não informado"),
+                    paragraph(text(order, "location")),
+                    paragraph(f"{description}\nEquipamento: {equipment}" if equipment else description),
+                    paragraph(f"{number(block['horas'])} h"),
+                    paragraph(", ".join(members)),
+                    paragraph(formatted_optional_day(text(order, "targcompdate"))),
+                    paragraph(status_label),
+                ])
+            widths = [38, 47, 45, 62, width - 38 - 47 - 45 - 62 - 47 - 70 - 48 - 48, 47, 70, 48, 48]
+            grid = LongTable(rows, colWidths=widths, repeatRows=1, splitByRow=1, hAlign="LEFT")
+            grid.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), BLUE),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F3F7FC")]),
+                ("GRID", (0, 0), (-1, -1), .3, colors.HexColor("#DCE4F0")),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 3), ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+                ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ]))
+            day_content.append(grid)
+        content.extend([KeepTogether(day_content), Spacer(1, 8)])
+
+    attention = []
+    for block in blocks:
+        order = orders.get(block["ot"], {})
+        wonum = clean(text(order, "wonum"), block["ot"])
+        location = text(order, "location").strip()
+        requirement = doc.get("requisitos", {}).get(block["ot"], {})
+        if not location:
+            attention.append(f"A OT {wonum} está sem local informado.")
+        if not requirement.get("duracao"):
+            attention.append(f"A OT {wonum} está sem duração informada.")
+        deadline = text(order, "targcompdate")[:10]
+        try:
+            if deadline and block["dia"] > date.fromisoformat(deadline).isoformat():
+                attention.append(f"A OT {wonum} possui data-limite em {formatted_day(deadline)} e está programada para {formatted_day(block['dia'])}.")
+        except ValueError:
+            pass
+        if block["id"] in overloaded:
+            attention.append(f"A carga semanal de {clean(person.get('nome'))} excede a capacidade na semana de {formatted_day(block['dia'])}.")
+    for placement in doc.get("posicionamentos", []):
+        if placement["executante"] == person_id:
+            order = orders.get(placement["ot"], {})
+            attention.append(f"A OT {clean(text(order, 'wonum'), placement['ot'])} possui posicionamento sem data programada definitiva.")
+    if attention:
+        content.extend([paragraph("PONTOS DE ATENÇÃO", "title")])
+        seen = set()
+        for message in attention:
+            if message not in seen:
+                seen.add(message)
+                content.append(paragraph(f"• {message}", "body"))
+    if not has_activities:
+        content.extend([paragraph("OBSERVAÇÕES", "title"), paragraph("Nenhuma atividade está atribuída a este executante no período.", "muted")])
+
+    pdf.build(content, onFirstPage=header, onLaterPages=header, canvasmaker=NumberedCanvas)
+    return output.getvalue()
+
+
+def render_bma_planned_pdf(results, sectors, inicio, fim, selected_orders=None):
+    output = BytesIO()
+    pagesize = A3
+    pdf = SimpleDocTemplate(output, pagesize=pagesize, leftMargin=22, rightMargin=22,
+                            topMargin=88, bottomMargin=38,
+                            title="Cronograma das OTs planejadas no BMA",
+                            author="Fabricio Silva - Desenvolvedor")
+    page_width = pagesize[0] - 44
+
+    selected_descriptions = {
+        str(order.get("wonum", "")).strip().upper(): str(order.get("description", "")).strip()
+        for order in (selected_orders or [])
+    }
+    name_lookup = {}
+    local_descriptions = {}
+    try:
+        from models.database import listar_ordens_trabalho
+        from services.pcm_planning import text
+        for local_order in listar_ordens_trabalho(sectors):
+            key = f'{str(local_order.get("siteid", "")).strip().upper()}:{str(local_order.get("wonum", "")).strip().upper()}'
+            description = compact(text(local_order, "description") or text(local_order, "descricao") or text(local_order, "description_longdescription"))
+            if description != "—":
+                local_descriptions[key] = description
+                local_descriptions[str(local_order.get("wonum", "")).strip().upper()] = description
+    except Exception:
+        pass
+    try:
+        from models.database import listar_mao_de_obra
+        workforce = listar_mao_de_obra(None, filtrar_nf=False)
+        for person in workforce.get("profissionais", []):
+            name_lookup[str(person.get("matricula", "")).strip().upper()] = str(person.get("nome", "")).strip()
+    except Exception:
+        pass
+
+    def clean(value, fallback="—"):
+        text_value = str(value or "").strip()
+        return text_value if text_value and text_value.lower() not in {"none", "null", "undefined"} else fallback
+
+    def compact(value, fallback="—"):
+        text_value = re.sub(r"\s+", " ", clean(value, fallback)).strip()
+        text_value = re.sub(r"<[^>]+>", " ", text_value)
+        return re.sub(r"\s+", " ", text_value).strip()
+
+    def matricula_from(value):
+        raw = str(value or "").strip()
+        match = re.search(r"\b([A-Za-z]\d{4,})\b", raw)
+        return match.group(1).upper() if match else ""
+
+    def field_value(data, *names):
+        if not isinstance(data, dict):
+            return ""
+        normalized_names = {re.sub(r"[^a-z0-9]", "", str(name).lower()) for name in names}
+        for key, value in data.items():
+            normalized_key = re.sub(r"[^a-z0-9]", "", str(key).lower())
+            if normalized_key in normalized_names:
+                return value
+        return ""
+
+    def resolve_assignment(assignment, result):
+        raw = assignment if isinstance(assignment, dict) else {"laborcode": assignment}
+        matricula = compact(raw.get("matricula") or raw.get("laborcode") or "")
+        matricula = matricula_from(matricula) or compact(raw.get("laborcode"))
+        name = compact(raw.get("nome") or raw.get("name") or name_lookup.get(matricula.upper(), ""))
+        if not name:
+            name = matricula_from(result.get("executor"))
+            executor = compact(result.get("executor"))
+            if matricula_from(executor) and matricula_from(executor).upper() == matricula.upper():
+                name = re.sub(r"^[A-Z]?\d{4,}\s*[-|:]?\s*", "", executor, flags=re.IGNORECASE).strip()
+        return matricula, compact(name, "Não informado")
+
+    styles = {
+        "title": ParagraphStyle("planned_title", fontName="Helvetica-Bold", fontSize=10,
+                                leading=12, textColor=BLUE, spaceAfter=5),
+        "body": ParagraphStyle("planned_body", fontName="Helvetica", fontSize=6.8,
+                               leading=8.2, textColor=INK, splitLongWords=True),
+        "head": ParagraphStyle("planned_head", fontName="Helvetica-Bold", fontSize=6.2,
+                               leading=7.2, textColor=colors.white, alignment=TA_CENTER,
+                               splitLongWords=True),
+    }
+
+    def paragraph(value, style="body"):
+        return Paragraph(escape(compact(value)).replace("\n", "<br/>"), styles[style])
+
+    def header(canvas, document):
+        canvas.saveState()
+        w, h = pagesize
+        canvas.setFillColor(NAVY)
+        canvas.rect(0, h - 72, w, 72, fill=1, stroke=0)
+        canvas.setFillColor(colors.HexColor("#F7F9FC"))
+        canvas.rect(0, h - 72, 195, 72, fill=1, stroke=0)
+        canvas.drawImage(str(BRAND_IMAGE), 8, h - 66, width=180, height=58,
+                         mask="auto", preserveAspectRatio=True, anchor="c")
+        canvas.setStrokeColor(colors.HexColor("#7F9DC4"))
+        canvas.line(205, h - 10, 205, h - 62)
+        canvas.setFillColor(YELLOW)
+        canvas.setFont("Helvetica-Bold", 11)
+        canvas.drawString(217, h - 27, "CRONOGRAMA DAS OTs PLANEJADAS")
+        canvas.setFillColor(colors.white)
+        canvas.setFont("Helvetica", 8)
+        canvas.drawString(217, h - 44, f"{formatted_optional_day(inicio)} a {formatted_optional_day(fim)}")
+        canvas.setFont("Helvetica", 7)
+        sector_labels = ["NFE" if sector == "RES-TC-NF" else sector for sector in sectors]
+        canvas.drawString(217, h - 58, "Setores: " + (", ".join(sector_labels) if sector_labels else "Não informado"))
+        canvas.setStrokeColor(colors.HexColor("#CCD9EA"))
+        canvas.line(22, 28, w - 22, 28)
+        canvas.setFillColor(BLUE)
+        canvas.setFont("Helvetica-Bold", 6)
+        canvas.drawString(22, 18, "Planning & Scheduling Michelin")
+        canvas.drawRightString(w - 22, 8, "Desenvolvido por Fabricio Silva")
+        canvas.setFillColor(MUTED)
+        canvas.setFont("Helvetica", 6)
+        canvas.drawRightString(w - 22, 18, f"Gerado em {datetime.now().strftime('%d/%m/%Y às %H:%M')}")
+        canvas.restoreState()
+
+    weekdays = (
+        "SEGUNDA-FEIRA", "TERÇA-FEIRA", "QUARTA-FEIRA",
+        "QUINTA-FEIRA", "SEXTA-FEIRA", "SÁBADO", "DOMINGO",
+    )
+
+    planned_results = [result for result in results
+                       if result.get("situacao_consulta") in {"planejada", "sucesso"}
+                       or result.get("data_planejada") or result.get("dia_execucao")]
+
+    grouped = defaultdict(list)
+
+    for result in planned_results:
+        adicionais = result.get("dados_adicionais") or {}
+        campos_ordem = adicionais.get("campos_ordem") or {}
+        ordem_bma = result.get("ordem_bma") or {}
+        ot_number = compact(result.get("numero_ot") or result.get("wonum"))
+        ot_key = f'{str(result.get("siteid", "")).strip().upper()}:{str(ot_number).strip().upper()}'
+        description = compact(
+            result.get("descricao") or result.get("description")
+            or field_value(campos_ordem, "Descrição", "Descricao", "Resumo", "Descrição curta", "Descrição da OT", "Description")
+            or field_value(ordem_bma, "description", "description_longdescription", "Descrição", "Descricao")
+            or selected_descriptions.get(str(ot_number).strip().upper())
+            or local_descriptions.get(ot_key)
+            or local_descriptions.get(str(ot_number).strip().upper())
+        )
+        assignments = adicionais.get("atribuicoes") or adicionais.get("assignments") or []
+        if not isinstance(assignments, list):
+            assignments = []
+        if not assignments:
+            assignments = [None]
+
+        duration = compact(result.get("duracao_planejada"), "—")
+        for assignment in assignments:
+            matricula, name = resolve_assignment(assignment, result)
+            raw_assignment = assignment if isinstance(assignment, dict) else {}
+            start_text = compact(raw_assignment.get("inicio") or raw_assignment.get("data") or result.get("janela_execucao"), "—")
+            hours = compact(raw_assignment.get("horas") or raw_assignment.get("hours") or duration, "—")
+            if hours != "—" and not re.search(r"h|:|hora", str(hours), re.IGNORECASE):
+                try:
+                    hours = f"{number(float(str(hours).replace(',', '.')))} h"
+                except (TypeError, ValueError):
+                    pass
+            day_match = re.search(r"\b(\d{2}[/-]\d{2}[/-]\d{4}|\d{4}-\d{2}-\d{2})\b", start_text)
+            day_key = day_match.group(1) if day_match else compact(
+                result.get("dia_execucao") or result.get("data_planejada") or result.get("inicio_planejado")
+            )
+            if day_key and re.match(r"\d{4}-\d{2}-\d{2}", day_key):
+                day_key = datetime.strptime(day_key, "%Y-%m-%d").strftime("%d/%m/%Y")
+            elif day_key:
+                day_key = day_key.replace("-", "/")
+            assignment_start = start_text
+            grouped[day_key].append([
+                compact(result.get("numero_ot") or result.get("wonum")),
+                description,
+                name,
+                hours,
+            ])
+
+    def parse_execution_day(value):
+        for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d"):
+            try:
+                return datetime.strptime(str(value).strip()[:10], fmt).date()
+            except ValueError:
+                continue
+        return None
+
+    content = [
+        paragraph("OTs planejadas no BMA", "title"),
+        paragraph(f"Período: {formatted_optional_day(inicio)} a {formatted_optional_day(fim)} · {len(planned_results)} OT(s)", "body"),
+        Spacer(1, 8),
+    ]
+
+    ordered_days = []
+    for day_label in grouped:
+        parsed = parse_execution_day(day_label)
+        ordered_days.append((parsed or date.min, day_label))
+
+    ordered_days.sort(key=lambda item: (item[0], item[1]))
+
+    def natural_ot_sort(value):
+        ot_value = str(value or "")
+        parts = re.findall(r"(\d+|\D+)", ot_value.upper())
+        return tuple((1, int(part)) if part.isdigit() else (0, part) for part in parts)
+
+    day_colors = {
+        0: colors.HexColor("#EDF4FC"),
+        1: colors.HexColor("#F1F7EE"),
+        2: colors.HexColor("#FFF7DF"),
+        3: colors.HexColor("#F4EFF9"),
+        4: colors.HexColor("#EEF8F7"),
+        5: colors.HexColor("#F2F4F7"),
+        6: colors.HexColor("#FFF1F1"),
+    }
+
+    for _, day_label in ordered_days:
+        parsed_day = parse_execution_day(day_label)
+        weekday = weekdays[parsed_day.weekday()] if parsed_day else "DIA NÃO INFORMADO"
+        day_color = day_colors.get(parsed_day.weekday(), colors.HexColor("#F3F7FC")) if parsed_day else day_colors[6]
+        day_band = Table([[paragraph(f"{weekday} · {day_label}", "title")]], colWidths=[page_width], hAlign="LEFT")
+        day_band.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), day_color),
+            ("BOX", (0, 0), (-1, -1), .4, colors.HexColor("#CBD8EA")),
+            ("LEFTPADDING", (0, 0), (-1, -1), 8),
+            ("TOPPADDING", (0, 0), (-1, -1), 6),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ]))
+        rows = [[paragraph(label, "head") for label in (
+            "OT", "Descrição da atividade", "Nome", "Duração",
+        )]]
+        sorted_rows = sorted(
+            grouped[day_label],
+            key=lambda row: (
+                natural_ot_sort(row[0]),
+                unicodedata.normalize("NFKD", str(row[2])).encode("ascii", "ignore").decode("ascii").upper(),
+            ),
+        )
+        for row in sorted_rows:
+            rows.append([paragraph(value) for value in row])
+
+        widths = [60, page_width - 60 - 190 - 75, 190, 75]
+        grid = LongTable(rows, colWidths=widths, repeatRows=1, splitByRow=1, hAlign="LEFT")
+        grid.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), BLUE),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, day_color]),
+            ("GRID", (0, 0), (-1, -1), .35, colors.HexColor("#D4E0F1")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 4), ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ]))
+        content.append(KeepTogether([day_band, grid, Spacer(1, 10)]))
+
+    if not ordered_days:
+        content.append(paragraph("Nenhuma atividade planejada com data válida.", "body"))
+    pdf.build(content, onFirstPage=header, onLaterPages=header, canvasmaker=NumberedCanvas)
     return output.getvalue()

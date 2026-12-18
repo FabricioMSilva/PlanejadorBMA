@@ -7,8 +7,11 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from models.database import get_connection, listar_mao_de_obra, listar_ordens_trabalho, obter_equipe
-from services.labor_planning import PlanejamentoEquipe, calcular_equipe
+from models.database import (
+    get_connection, listar_etapas_pcm, listar_mao_de_obra, listar_ordens_trabalho,
+    obter_equipe, registrar_etapa_pcm,
+)
+from services.labor_planning import PlanejamentoEquipe
 from services.pcm_capacity import week_start, weekly_totals
 
 TERMINAL = {"CAN", "CANCELADA", "CLOSE", "COMP", "HISTEDIT"}
@@ -64,6 +67,7 @@ class PlanChange(Input):
     requisitos: dict[str, Requirement]
     blocos: list[Block] = Field(max_length=10000)
     indisponibilidades: list[Unavailable] = Field(default_factory=list, max_length=10000)
+    preparador_id: str | None = Field(default=None, min_length=1, max_length=200)
     motivo: str = Field(min_length=1, max_length=1000)
     confirmar: bool = False
     atualizar_especialidades: bool = False
@@ -83,10 +87,17 @@ class RefreshPlanOrders(Input):
 class PlanTeamChange(Input):
     revisao: int = Field(ge=1)
     equipe: PlanejamentoEquipe
+    devolver_ots: list[str] = Field(default_factory=list, max_length=20000)
 
 
 class NewPlan(Input):
     setores: list[str] = Field(min_length=1, max_length=28)
+
+
+class ReversePlan(Input):
+    setores: list[str] = Field(min_length=1, max_length=28)
+    inicio: date
+    fim: date
 
 
 class Suggestion(Input):
@@ -99,7 +110,7 @@ class ExportOrders(Input):
     setores: list[str] = Field(min_length=1, max_length=28)
     inicio: date | None = None
     fim: date | None = None
-    modo: Literal["pm", "corretiva"]
+    modo: Literal["pm", "corretiva", "periodo"]
     ordens: list[str] = Field(max_length=20000)
 
 
@@ -132,6 +143,19 @@ def day_value(value: str) -> str | None:
         return None
 
 
+def system_local_day(value: str) -> str | None:
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        if len(value) == 10:
+            return date.fromisoformat(value).isoformat()
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return (parsed.astimezone().date() if parsed.tzinfo else parsed.date()).isoformat()
+    except ValueError:
+        return None
+
+
 def pm_constraint_before_end(order: dict, end: str) -> bool:
     not_before = day_value(text(order, "sneconstraint"))
     return bool(not_before and not_before < end)
@@ -144,6 +168,13 @@ def mode_for(order: dict) -> str | None:
     if kind in ("I", "S") and text(order, "description").strip().upper().startswith("PM"):
         return "pm"
     return None
+
+
+def overdue_pm(order: dict, today: date | None = None) -> bool:
+    if mode_for(order) != "pm":
+        return False
+    deadline = system_local_day(text(order, "fnlconstraint"))
+    return bool(deadline and deadline < (today or date.today()).isoformat())
 
 
 def has_existing_planning_info(order: dict) -> bool:
@@ -161,11 +192,12 @@ def corrective_available(order: dict) -> bool:
         (status == "PREPARED" and not text(order, "schedstart").strip()) or status in ("WFSCH", "WSCH"))
 
 
-def eligible(sectors: list[str], start: str, end: str) -> list[dict]:
+def eligible(sectors: list[str], start: str, end: str, today: date | None = None) -> list[dict]:
     return [order for order in listar_ordens_trabalho(sectors)
             if order["status"].upper() not in TERMINAL and
-            (corrective_available(order) or (mode_for(order) == "pm" and pm_constraint_before_end(order, end)
-                                                 and not has_existing_planning_info(order)))]
+            (corrective_available(order) or (mode_for(order) == "pm" and
+             (overdue_pm(order, today) or (pm_constraint_before_end(order, end)
+                                           and not has_existing_planning_info(order)))))]
 
 
 def get_plan(plan_id: str, revision: int | None = None) -> dict:
@@ -191,9 +223,78 @@ def delete_plan(plan_id: str) -> dict:
         row = conn.execute("SELECT id FROM pcm_planos WHERE id=?", (plan_id,)).fetchone()
         if row is None:
             raise LookupError("Planejamento nao encontrado.")
+        conn.execute("DELETE FROM pcm_workflow_completions WHERE plano_id=?", (plan_id,))
         conn.execute("DELETE FROM pcm_revisoes WHERE plano_id=?", (plan_id,))
         conn.execute("DELETE FROM pcm_planos WHERE id=?", (plan_id,))
     return {"id": plan_id, "deleted": True}
+
+
+def workflow_progress(plan_id: str | None = None, sectors: list[str] | None = None) -> dict:
+    doc = get_plan(plan_id) if plan_id else None
+    selected_sectors = sorted({str(sector).strip().upper() for sector in (doc or {}).get("setores", sectors or [])
+                               if str(sector).strip()})
+    if not selected_sectors:
+        return {"revision": doc.get("revisao") if doc else None,
+                "completed": [False] * 6, "available": [True, False, False, False, False, False]}
+
+    scope = set(selected_sectors)
+    with get_connection() as conn:
+        sync_rows = conn.execute(
+            """SELECT status, tipo, setores_json FROM planejamento_sync_runs
+               WHERE status='completed' AND tipo='ots' ORDER BY concluida_em DESC LIMIT 100""",
+        ).fetchall()
+        synced = False
+        for row in sync_rows:
+            try:
+                if {str(item).strip().upper() for item in json.loads(row["setores_json"])} == scope:
+                    synced = True
+                    break
+            except (TypeError, ValueError):
+                continue
+
+        saved_team = (doc or {}).get("equipe") or obter_equipe(selected_sectors)
+        try:
+            team = PlanejamentoEquipe.model_validate(saved_team) if saved_team else None
+            team_saved = bool(
+                team and team.executantes and team.planejador.strip()
+                and str(team.inicio) == str((doc or {}).get("inicio", team.inicio))
+                and str(team.fim) == str((doc or {}).get("fim", team.fim))
+                and sorted(set(sector.upper() for sector in team.setores)) == selected_sectors
+            )
+        except (ValueError, TypeError):
+            team_saved = False
+
+        distribution_saved = bool(
+            doc and doc.get("status") == "confirmado" and doc.get("blocos")
+        )
+        if distribution_saved:
+            try:
+                validate_plan(doc, confirming=True)
+            except (KeyError, TypeError, ValueError):
+                distribution_saved = False
+        selection_saved = bool(doc and any(
+            requirement.get("selecionada") and not requirement.get("na_nuvem")
+            for requirement in doc.get("requisitos", {}).values()
+        ))
+        completions = listar_etapas_pcm(plan_id, doc["revisao"]) if doc else {}
+        completed = [
+            synced,
+            selection_saved,
+            selection_saved and team_saved,
+            distribution_saved,
+            5 in completions,
+            6 in completions,
+        ]
+        available = [
+            True,
+            all(completed[:1]),
+            all(completed[:2]),
+            all(completed[:3]),
+            all(completed[:4]),
+        ]
+        available.append(completed[5])
+        return {"revision": doc.get("revisao") if doc else None,
+            "completed": completed, "available": available, "sectors": selected_sectors}
 
 
 def revisions(plan_id: str) -> list[dict]:
@@ -234,10 +335,22 @@ def update_plan_team(plan_id: str, change: PlanTeamChange) -> dict:
     doc["equipe"] = team.model_dump(mode="json")
     doc["pessoas"] = people
     person_ids = {person["id"] for person in people}
-    if (any(member not in person_ids for block in doc["blocos"] for member in block["executantes"])
-            or any(item["executante"] not in person_ids for item in doc["indisponibilidades"])
-            or any(item["executante"] not in person_ids for item in doc.get("posicionamentos", []))):
-        raise ValueError("A equipe não pode remover executantes usados em blocos, indisponibilidades ou posicionamentos.")
+    if doc.get("preparador_id") not in person_ids:
+        doc["preparador_id"] = None
+    removed_ids = {person["id"] for person in current["pessoas"]} - person_ids
+    affected_orders = {block["ot"] for block in doc["blocos"]
+                       if any(member in removed_ids for member in block["executantes"])}
+    if set(change.devolver_ots) != affected_orders:
+        if affected_orders:
+            raise ValueError("Confirme a devolução à bancada das OTs com atividades dos executantes removidos.")
+        raise ValueError("A lista de OTs a devolver à bancada não corresponde às atividades afetadas.")
+    doc["blocos"] = [block for block in doc["blocos"] if block["ot"] not in affected_orders]
+    doc["horas_extras"] = [extra for extra in doc.get("horas_extras", [])
+                            if extra["executante"] in person_ids and extra["ot"] not in affected_orders]
+    doc["indisponibilidades"] = [item for item in doc["indisponibilidades"]
+                                  if item["executante"] in person_ids]
+    doc["posicionamentos"] = [item for item in doc.get("posicionamentos", [])
+                               if item["executante"] in person_ids and item["ot"] not in affected_orders]
     validate_plan(doc, current["status"] == "confirmado")
     doc.update(revisao=current["revisao"] + 1, atualizado_em=datetime.now(timezone.utc).isoformat(),
                motivo="Equipe do planejamento atualizada")
@@ -294,6 +407,7 @@ def create_plan(sectors: list[str]) -> dict:
         "id": str(uuid4()), "revisao": 1, "status": "rascunho", "inicio": str(team.inicio),
         "fim": str(team.fim), "setores": sorted(set(s.upper() for s in sectors)),
         "planejador": team.planejador, "atualizado_em": now, "motivo": "Criacao do rascunho",
+        "preparador_id": None,
         "integracoes": {"bma": "pendente_configuracao", "sharepoint": "pendente_configuracao"},
         "equipe": saved, "pessoas": [
             {"id": f"{m.orgid}:{m.matricula}", "nome": people[(m.orgid, m.matricula)]["nome"],
@@ -317,7 +431,73 @@ def create_plan(sectors: list[str]) -> dict:
     return doc
 
 
-def add_orders_to_plan(plan_id: str, request: AddOrders) -> dict:
+def create_reverse_plan(sectors: list[str], inicio: date, fim: date) -> dict:
+    if fim < inicio:
+        raise ValueError("O fim da busca deve ser posterior ou igual ao início.")
+    normalized = sorted({sector.upper() for sector in sectors if sector.strip()})
+    if not normalized:
+        raise ValueError("Selecione ao menos um setor.")
+    saved = obter_equipe(normalized)
+    if saved is None:
+        raise ValueError("Defina e salve a equipe antes de criar o cronograma reverso.")
+    team = PlanejamentoEquipe.model_validate(saved)
+    if not team.executantes:
+        raise ValueError("Selecione ao menos uma mão de obra para criar o cronograma.")
+
+    labor = listar_mao_de_obra(normalized)
+    for member in team.executantes:
+        available = sorted({day for day in (member.dias_disponiveis or []) if inicio <= day <= fim})
+        if not available:
+            available = [inicio + timedelta(days=offset) for offset in range((fim - inicio).days + 1)]
+        member.capacidade = "dias_8h"
+        member.dias_disponiveis = available
+        member.ajuste_horas = 0
+        member.ajustes_datas = {}
+        member.ausencias = []
+    people_by_key = {(person["orgid"], person["matricula"]): person for person in labor["profissionais"]}
+    equipe = team.model_dump(mode="json")
+    equipe.update({"setores": normalized, "inicio": inicio.isoformat(), "fim": fim.isoformat()})
+
+    now = datetime.now(timezone.utc).isoformat()
+    doc = {
+        "id": str(uuid4()), "revisao": 1, "status": "rascunho",
+        "inicio": inicio.isoformat(), "fim": fim.isoformat(), "setores": normalized,
+        "planejador": team.planejador, "atualizado_em": now,
+        "motivo": "Cronograma reverso criado a partir das OTs planejadas no BMA",
+        "preparador_id": None,
+        "integracoes": {"bma": "importacao_reversa", "sharepoint": "pendente_configuracao"},
+        "equipe": equipe,
+        "pessoas": [
+            {
+                "id": f"{member.orgid}:{member.matricula}",
+                "nome": (people_by_key.get((member.orgid, member.matricula)) or {}).get("nome", member.matricula),
+                "orgid": member.orgid,
+                "matricula": member.matricula,
+                "funcao": member.funcao,
+                "funcao_descricao": next(
+                    (craft["descricao"] for craft in (people_by_key.get((member.orgid, member.matricula)) or {}).get("especialidades", [])
+                     if craft["codigo"] == member.funcao),
+                    member.funcao,
+                ),
+                "dias": sorted(str(day) for day in (member.dias_disponiveis or [])),
+            }
+            for member in team.executantes
+        ],
+        "ordens": [], "requisitos": {}, "blocos": [], "posicionamentos": [],
+        "indisponibilidades": [], "horas_extras": [],
+    }
+    scope = json.dumps([["REVERSO", str(uuid4())]], ensure_ascii=False)
+    pdf = schedule_pdf(doc)
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT INTO pcm_planos VALUES (?,?,?,?,?,?)",
+                     (doc["id"], scope, 1, "rascunho", now, json.dumps(doc, ensure_ascii=False)))
+        conn.execute("INSERT INTO pcm_revisoes VALUES (?,?,?,?,?,?)",
+                     (doc["id"], 1, now, doc["motivo"], json.dumps(doc, ensure_ascii=False), pdf))
+    return doc
+
+
+def add_orders_to_plan(plan_id: str, request: AddOrders, selected_by_user: bool = False) -> dict:
     current = get_plan(plan_id)
     if current["revisao"] != request.revisao:
         raise ConflictError("O plano foi alterado. Recarregue antes de adicionar OTs.")
@@ -330,24 +510,28 @@ def add_orders_to_plan(plan_id: str, request: AddOrders) -> dict:
     candidates = {
         order_key(order): order
         for order in listar_ordens_trabalho(current["setores"])
-        if str(order.get("status") or "").strip().upper() in {"WSCH", "PREPARED", "WFSCH"}
-        and mode_for(order) == "pm"
+        if selected_by_user or (
+            str(order.get("status") or "").strip().upper() in {"WSCH", "PREPARED", "WFSCH"}
+            and mode_for(order) == "pm"
+        )
     }
     if not selected_keys.issubset(candidates):
-        raise ValueError("Uma ou mais OTs não estão mais no banco com status WSCH, PREPARED ou WFSCH.")
+        message = "Uma ou mais OTs selecionadas não estão mais na carteira dos setores do plano." if selected_by_user else "Uma ou mais OTs não estão mais no banco com status WSCH, PREPARED ou WFSCH."
+        raise ValueError(message)
 
     doc = copy.deepcopy(current)
     existing = {order_key(order): index for index, order in enumerate(doc["ordens"])}
-    for key in request.ordens:
-        if candidates[key]["status"].strip().upper() == "WFSCH" and not (
-            key in existing and doc["requisitos"][key].get("na_nuvem")
-        ):
-            raise ValueError("OT com status WFSCH só pode voltar se estiver na nuvem deste planejamento.")
     added = 0
     members = PlanejamentoEquipe.model_validate(doc["equipe"]).executantes
     for key in request.ordens:
         if key in existing:
             requirement = doc["requisitos"][key]
+            if selected_by_user:
+                if requirement.get("selecionada") and not requirement.get("na_nuvem"):
+                    continue
+                doc["requisitos"][key] = {**requirement, "selecionada": True, "na_nuvem": False}
+                added += 1
+                continue
             if not requirement.get("na_nuvem"):
                 continue
             doc["requisitos"][key] = {**requirement, "na_nuvem": False, "selecionada": False}
@@ -359,14 +543,18 @@ def add_orders_to_plan(plan_id: str, request: AddOrders) -> dict:
             duration = float(text(order, "estdur"))
         except ValueError:
             duration = 0
-        doc["ordens"].append({**order, "planejamento_adicionado": True})
+        doc["ordens"].append({**order, **({} if selected_by_user else {"planejamento_adicionado": True})})
         doc["requisitos"][key] = Requirement(
             duracao=duration if 0 < duration <= 1000 else None,
+            selecionada=selected_by_user,
+            na_nuvem=False,
             **labor_requirement(order, members),
         ).model_dump()
         added += 1
 
     if not added:
+        if selected_by_user:
+            return current
         raise ValueError("As OTs selecionadas já estão disponíveis neste cronograma.")
     validate_plan(doc)
     doc.update(
@@ -394,6 +582,10 @@ def add_orders_to_plan(plan_id: str, request: AddOrders) -> dict:
             (plan_id, doc["revisao"], doc["atualizado_em"], doc["motivo"], encoded, pdf),
         )
     return doc
+
+
+def add_selected_orders_to_plan(plan_id: str, request: AddOrders) -> dict:
+    return add_orders_to_plan(plan_id, request, selected_by_user=True)
 
 
 def refresh_plan_orders(plan_id: str, request: RefreshPlanOrders) -> dict:
@@ -446,6 +638,7 @@ def import_bma_schedule(plan_id: str, results: list[dict]) -> dict:
         raise ValueError("Importe o planejamento do BMA em um rascunho, sem substituir um plano confirmado.")
 
     doc = copy.deepcopy(current)
+    reverse_import = str((doc.get("integracoes") or {}).get("bma") or "").lower() == "importacao_reversa"
     available_orders = {order_key(order): order for order in listar_ordens_trabalho(doc["setores"])}
     for result in results:
         fresh = result.get("ordem_bma")
@@ -490,6 +683,12 @@ def import_bma_schedule(plan_id: str, results: list[dict]) -> dict:
             except ValueError:
                 continue
         return None
+
+    if reverse_import:
+        selected_inicio = date.fromisoformat(doc["inicio"])
+        selected_fim = date.fromisoformat(doc["fim"])
+        doc["equipe"]["inicio"] = selected_inicio.isoformat()
+        doc["equipe"]["fim"] = selected_fim.isoformat()
 
     for result in results:
         number = str(result.get("numero_ot", "")).strip().upper()
@@ -540,7 +739,7 @@ def import_bma_schedule(plan_id: str, results: list[dict]) -> dict:
             if not planned_start:
                 continue
             day = planned_start.date().isoformat()
-            if not doc["inicio"] <= day <= doc["fim"]:
+            if not reverse_import and not doc["inicio"] <= day <= doc["fim"]:
                 continue
             laborcode = str(assignment.get("laborcode", "")).strip().upper()
             matches = labor_by_code.get(laborcode, [])
@@ -568,7 +767,7 @@ def import_bma_schedule(plan_id: str, results: list[dict]) -> dict:
             if not planned_start:
                 continue
             day = planned_start.date().isoformat()
-            if not doc["inicio"] <= day <= doc["fim"]:
+            if not reverse_import and not doc["inicio"] <= day <= doc["fim"]:
                 continue
             raw_hours = str(assignment.get("horas", "")).strip().replace(",", ".")
             try:
@@ -719,7 +918,13 @@ def prepare_change(current: dict, change: PlanChange) -> dict:
     if current["revisao"] != change.revisao:
         raise ConflictError("Outro usuario alterou este plano. Recarregue antes de salvar.")
     doc = copy.deepcopy(current)
-    doc.update(change.model_dump(mode="json", exclude={"revisao", "confirmar", "motivo", "atualizar_especialidades"}))
+    doc.update(change.model_dump(mode="json", exclude={"revisao", "confirmar", "motivo", "atualizar_especialidades", "preparador_id"}))
+    if "preparador_id" in change.model_fields_set:
+        preparador_id = change.preparador_id
+        team_ids = {person["id"] for person in doc.get("pessoas", [])}
+        if preparador_id is not None and preparador_id not in team_ids:
+            raise ValueError("O preparador deve pertencer à equipe deste planejamento.")
+        doc["preparador_id"] = preparador_id
     for block in doc["blocos"]:
         block["inicio"] = 0
     if set(doc["requisitos"]) != {order_key(order) for order in doc["ordens"]}:
@@ -810,7 +1015,18 @@ def validate_plan(doc: dict, confirming: bool = False) -> None:
             raise ValueError("Posicionamento de OT invalido ou duplicado.")
         positioned.add(placement["ot"])
     if confirming and positioned:
-        raise ValueError("Complete os dados e as horas das OTs posicionadas no rascunho ou retire seus cartoes antes de confirmar.")
+        details = []
+        for placement in doc.get("posicionamentos", []):
+            order = orders[placement["ot"]]
+            person = people[placement["executante"]]
+            number = str(order.get("wonum") or placement["ot"])
+            name = str(person.get("nome") or placement["executante"])
+            day = date.fromisoformat(placement["dia"]).strftime("%d/%m/%Y")
+            details.append(f"{number} - {name} - {day}")
+        raise ValueError(
+            "Complete os dados e as horas das OTs posicionadas no rascunho: "
+            f"{'; '.join(details)}. Retire seus cartoes antes de confirmar."
+        )
     unavailable = set()
     for item in doc["indisponibilidades"]:
         key = (item["executante"], item["dia"])
@@ -874,15 +1090,38 @@ def validate_plan(doc: dict, confirming: bool = False) -> None:
                 raise ValueError(f"{orders[ot]['wonum']}: atividade parcialmente alocada. Complete ou retire antes de confirmar.")
 
 
+def _selection_only_update(current: dict, doc: dict) -> bool:
+    unchanged_fields = (
+        "equipe", "pessoas", "ordens", "blocos", "indisponibilidades", "posicionamentos", "horas_extras",
+    )
+    if any(current.get(field) != doc.get(field) for field in unchanged_fields):
+        return False
+    current_requirements = current.get("requisitos", {})
+    next_requirements = doc.get("requisitos", {})
+    if current_requirements.keys() != next_requirements.keys():
+        return False
+    selection_fields = {"selecionada", "na_nuvem"}
+    return all(
+        {key: value for key, value in requirement.items() if key not in selection_fields}
+        == {key: value for key, value in next_requirements[order].items() if key not in selection_fields}
+        for order, requirement in current_requirements.items()
+    )
+
+
 def save_plan(plan_id: str, change: PlanChange) -> dict:
     current = get_plan(plan_id)
     doc = prepare_change(current, change)
+    selection_only = (
+        current["status"] == "confirmado" and not change.confirmar and _selection_only_update(current, doc)
+    )
     if change.confirmar and current["status"] == "rascunho" and not doc["blocos"]:
         raise ValueError("Aloque ao menos uma atividade antes de confirmar.")
-    validate_plan(doc, change.confirmar or current["status"] == "confirmado")
-    # Recheck active workforce and open orders when confirming or revising an operational plan.
-    if change.confirmar or current["status"] == "confirmado":
+    if not selection_only:
+        validate_plan(doc, change.confirmar)
+    # Selection metadata can advance to the schedule without revalidating unchanged operations.
+    if change.confirmar or (current["status"] == "confirmado" and not selection_only):
         calcular_equipe(PlanejamentoEquipe.model_validate(doc["equipe"]), listar_mao_de_obra(doc["setores"]))
+    if change.confirmar:
         active = {order_key(o) for o in listar_ordens_trabalho(doc["setores"]) if o["status"].upper() not in TERMINAL}
         if any(block["ot"] not in active for block in doc["blocos"]):
             raise ValueError("Uma OT alocada foi encerrada ou saiu dos setores. Retire-a e revise o plano.")
@@ -893,7 +1132,7 @@ def save_plan(plan_id: str, change: PlanChange) -> dict:
     pdf = schedule_pdf(doc)
     with get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        if doc["status"] == "confirmado":
+        if doc["status"] == "confirmado" and not selection_only:
             validate_confirmed_capacity(conn, plan_id, doc)
         updated = conn.execute(
             "UPDATE pcm_planos SET revisao=?,status=?,atualizado_em=?,dados_json=? WHERE id=? AND revisao=?",
@@ -1008,18 +1247,43 @@ def suggest(current: dict, request: Suggestion) -> dict:
     return {"blocos": doc["blocos"], "mensagens": messages}
 
 
+def order_in_dashboard_period(order: dict, start: str, end: str) -> bool:
+    if corrective_available(order):
+        return True
+    not_before = day_value(text(order, "sneconstraint"))
+    not_after = day_value(text(order, "fnlconstraint"))
+    if not_before or not_after:
+        return (not not_before or not_before <= end) and (not not_after or not_after >= start) \
+            and (not not_before or not not_after or not_before <= not_after)
+    dates = []
+    for from_key, to_key in (("targstartdate", "targcompdate"), ("schedstart", "schedfinish")):
+        from_day, to_day = day_value(text(order, from_key)), day_value(text(order, to_key))
+        if from_day and to_day and from_day <= to_day and from_day <= end and to_day >= start:
+            return True
+        dates.extend((from_day, to_day))
+    return any(day and start <= day <= end for day in dates)
+
+
 def spreadsheet(payload: ExportOrders) -> bytes:
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill
     if payload.modo == "pm" and (payload.inicio is None or payload.fim is None or payload.fim < payload.inicio):
         raise ValueError("Informe um periodo valido para exportar as preventivas.")
-    available = {order_key(o): o for o in eligible(payload.setores, str(payload.inicio or ""), str(payload.fim or ""))
-                 if mode_for(o) == payload.modo}
+    if payload.modo == "periodo":
+        if payload.inicio is None or payload.fim is None or payload.fim < payload.inicio:
+            raise ValueError("Confirme um periodo valido para exportar os indicadores.")
+        available = {order_key(order): order for order in listar_ordens_trabalho(payload.setores)
+                     if str(order.get("status") or "").upper() not in {"CAN", "CLOSE", "COMP", "HISTEDIT"}
+                     and (mode_for(order) == "pm" or corrective_available(order))
+                     and order_in_dashboard_period(order, str(payload.inicio), str(payload.fim))}
+    else:
+        available = {order_key(o): o for o in eligible(payload.setores, str(payload.inicio or ""), str(payload.fim or ""))
+                     if mode_for(o) == payload.modo}
     if len(set(payload.ordens)) != len(payload.ordens) or any(key not in available for key in payload.ordens):
         raise ValueError("A exportacao contem OT fora da carteira selecionada. Recarregue os dados.")
     workbook = Workbook()
     sheet = workbook.active
-    sheet.title = "PM" if payload.modo == "pm" else "Corretiva"
+    sheet.title = {"pm": "PM", "corretiva": "Corretiva", "periodo": "OTs do periodo"}[payload.modo]
     columns = [("wonum", "OT"), ("description", "Descricao"), ("status", "Status"),
                ("worktype", "Tipo"), ("maintenanceshop", "Setor"), ("location", "Local"),
                ("assetnum", "Equipamento"), ("estdur", "Duracao (h)"), ("estlabhrs", "HH estimado"),
@@ -1094,8 +1358,10 @@ def get_pdf(plan_id: str, revision: int) -> bytes:
     return bytes(row["pdf"])
 
 
-def get_person_pdf(plan_id: str, revision: int, executante: str) -> bytes:
+def get_person_pdf(plan_id: str, revision: int, executante: str, snapshot: PlanChange | None = None) -> bytes:
     doc = get_plan(plan_id, revision)
+    if snapshot is not None:
+        doc = prepare_change(doc, snapshot)
     person = next((item for item in doc["pessoas"] if item["id"] == executante), None)
     if person is None:
         raise LookupError("Executante nao encontrado nesta revisao.")
@@ -1103,11 +1369,10 @@ def get_person_pdf(plan_id: str, revision: int, executante: str) -> bytes:
         {**block, "executantes": [executante]}
         for block in doc["blocos"] if executante in block["executantes"]
     ]
-    if not blocks:
-        raise ValueError("Este executante nao possui atividades na revisao.")
     order_keys = {block["ot"] for block in blocks}
     individual = copy.deepcopy(doc)
     individual["pessoas"] = [person]
+    individual["pessoa_nomes"] = {item["id"]: item["nome"] for item in doc["pessoas"]}
     individual["ordens"] = [order for order in doc["ordens"] if order_key(order) in order_keys]
     individual["requisitos"] = {key: value for key, value in doc["requisitos"].items() if key in order_keys}
     individual["blocos"] = blocks
@@ -1120,4 +1385,31 @@ def get_person_pdf(plan_id: str, revision: int, executante: str) -> bytes:
         if f'{member["orgid"]}:{member["matricula"]}' == executante
     ]
     individual["motivo"] = f"PDF individual · {person['nome']}"
-    return schedule_pdf(individual)
+    from services.pcm_pdf import render_person_schedule
+    return render_person_schedule(individual)
+
+
+def get_people_pdfs_zip(plan_id: str, revision: int, executantes: list[str], snapshot: PlanChange) -> bytes:
+    import io
+    import re
+    import unicodedata
+    import zipfile
+
+    if not executantes:
+        raise ValueError("Selecione ao menos um executante para exportar.")
+    if len(executantes) != len(set(executantes)):
+        raise ValueError("A seleção contém executantes duplicados.")
+    doc = get_plan(plan_id, revision)
+    people = {person["id"]: person for person in doc["pessoas"]}
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for index, person_id in enumerate(executantes, start=1):
+            person = people.get(person_id)
+            if person is None:
+                raise LookupError("Executante nao encontrado nesta revisao.")
+            name = unicodedata.normalize("NFKD", person["nome"]).encode("ascii", "ignore").decode("ascii")
+            name = re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_")[:72] or "Executante"
+            registration = re.sub(r"[^A-Za-z0-9_-]+", "_", str(person.get("matricula") or person_id))[:32]
+            filename = f"{index:02d}_{name}_{registration}_{doc['inicio']}_{doc['fim']}.pdf"
+            archive.writestr(filename, get_person_pdf(plan_id, revision, person_id, snapshot))
+    return output.getvalue()

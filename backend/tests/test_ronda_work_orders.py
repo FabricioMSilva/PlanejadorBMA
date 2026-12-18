@@ -139,7 +139,8 @@ class RondaWorkOrderPreparationTests(unittest.TestCase):
 
     def test_quick_report_checkpoints_number_save_and_comp_in_order(self):
         order = {
-            "ronda": "Análise química", "labor": [{"laborcode": "E123"}, {"laborcode": "E456"}],
+            "ronda": "Análise química", "sharepoint_ids": [71],
+            "labor": [{"laborcode": "E123"}, {"laborcode": "E456"}],
             "work_type": "OTHER", "equipment_status": "OPERATING",
             "equipment": "403006100", "location": "OFICINA-NFE",
             "description_longdescription": "Descrição de teste", "start_date": "04/11/2026",
@@ -151,6 +152,7 @@ class RondaWorkOrderPreparationTests(unittest.TestCase):
             patch.object(ronda_bma, "_open_new_order", return_value="RES1234567"),
             patch.object(ronda_bma, "_set") as set_field,
             patch.object(ronda_bma, "_set_long_description"),
+            patch.object(ronda_bma, "_confirm_work_type_change"),
             patch.object(ronda_bma, "_verify_fields") as verify_fields,
             patch.object(ronda_bma, "_save") as save_order,
             patch.object(ronda_bma, "_add_labor_row") as add_labor_row,
@@ -169,7 +171,9 @@ class RondaWorkOrderPreparationTests(unittest.TestCase):
             ("salva", "RES1234567"),
             ("COMP", "RES1234567"),
         ])
-        set_field.assert_any_call(driver, "Ordem de Trabalho description", "SITE-NFE-Análise química")
+        set_field.assert_any_call(
+            driver, "Ordem de Trabalho description", "SITE - NFE - Nº 71 - ANÁLISE QUÍMICA - 04/11/26",
+        )
         set_field.assert_any_call(driver, "Equipamento", "403006100")
         set_field.assert_any_call(driver, "Tipo de trabalho", "T")
         set_field.assert_any_call(driver, "Status do Equipamento", "NA")

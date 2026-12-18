@@ -1,16 +1,20 @@
+import tempfile
 import unittest
 import unittest.mock
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.common.by import By
 
+from models import database
 from services.BMAService import BMAServiceError
 from services.bma_page_monitor import BmaPageMonitor
 from services.bma_planning_reader import (
     PREPARED_STATUS_OPTION, FalhaGravacao, LeituraInterrompida, MatriculaNaoConfirmada,
-    OtNaoEncontrada, SessaoBmaExpirada,
-    obter_ots_do_cronograma, resultado_ot,
+    OtNaoEncontrada, SessaoBmaExpirada, obter_ots_do_cronograma, resultado_ot,
+    tem_planejamento_com_mao_de_obra,
 )
 
 
@@ -39,6 +43,7 @@ def labor_autocomplete_input(driver, suggestion):
 
 
 PLAN = {
+    "revisao": 1,
     "ordens": [order("RES1", "I"), order("RES2", "S"), order("RES3", "E")],
     "pessoas": [{"id": "p1", "nome": "Ana", "matricula": "e1"}, {"id": "p2", "nome": "Bia", "matricula": "E2"}],
     "blocos": [
@@ -51,6 +56,56 @@ PLAN = {
 }
 
 
+class BmaSelectedPlanningCheckCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        db_patch = patch.object(database, "DB_PATH", Path(self.tempdir.name) / "checks.db")
+        db_patch.start()
+        self.addCleanup(db_patch.stop)
+        database.init_db()
+
+    def test_check_results_are_persisted_and_invalidated_by_age_or_changedate(self):
+        order = {"siteid": "RES", "wonum": "RES1", "changedate": "2026-12-01T10:00:00-03:00"}
+        result = resultado_ot(
+            "RES1", siteid="RES", data_planejada="2026-12-10",
+            dados_adicionais={"atribuicoes": [{"laborcode": "E1", "inicio": "10/12/2026 08:00"}]},
+        )
+        self.assertEqual(database.salvar_verificacoes_planejamento_bma([order], [result]), 1)
+
+        valid = database.listar_verificacoes_planejamento_bma(
+            [order], now=datetime.now(timezone.utc) + timedelta(minutes=1),
+        )
+        self.assertEqual(valid[("RES", "RES1")]["resultado"]["numero_ot"], "RES1")
+        self.assertEqual(database.listar_verificacoes_planejamento_bma(
+            [{**order, "changedate": "2026-12-02T10:00:00-03:00"}],
+        ), {})
+        self.assertEqual(database.listar_verificacoes_planejamento_bma(
+            [order], now=datetime.now(timezone.utc) + timedelta(hours=25),
+        ), {})
+
+    def test_cached_check_reuses_completed_monitor_without_browser_thread(self):
+        order = {"siteid": "RES", "wonum": "RES1", "changedate": "2026-12-01T10:00:00-03:00"}
+        result = resultado_ot(
+            "RES1", siteid="RES", data_planejada="2026-12-10",
+            dados_adicionais={"atribuicoes": [{"laborcode": "E1", "inicio": "10/12/2026 08:00"}]},
+        )
+        database.salvar_verificacoes_planejamento_bma([order], [result])
+        monitor = BmaPageMonitor()
+        local_order = {**order, "dados": {"changedate": order["changedate"]}}
+
+        with patch("services.bma_planning_reader.listar_ordens_trabalho", return_value=[local_order]), \
+             patch("services.bma_planning_reader.Thread") as browser_thread:
+            started = monitor.verificar_planejamento_bma(["RES-TC-NF"], [{"siteid": "RES", "wonum": "RES1"}])
+
+        state = monitor.get(started["monitor_id"])
+        self.assertEqual(state["status"], "completed")
+        self.assertEqual(state["mode"], "planning_check")
+        self.assertEqual(state["planned_wonums"], ["RES1"])
+        self.assertIn("banco local", state["message"])
+        browser_thread.assert_not_called()
+
+
 class BmaPlanningReaderTests(unittest.TestCase):
     def setUp(self):
         self.monitor = BmaPageMonitor()
@@ -60,6 +115,30 @@ class BmaPlanningReaderTests(unittest.TestCase):
             self.monitor_id = self.monitor.enviar_planejamento("plano")["monitor_id"]
         with patch("services.bma_planning_reader.get_plan", return_value=PLAN):
             self.ots = obter_ots_do_cronograma("plano")
+
+    @staticmethod
+    def _simulate_date_saves(campos):
+        atuais = dict(campos)
+        ordem = []
+
+        def salvar(_monitor_id, _driver, _numero, campo, valor, _inicio, _final, **_kwargs):
+            atuais[campo] = valor.strftime("%d/%m/%Y %H:%M")
+            ordem.append(campo)
+
+        return atuais, ordem, salvar
+
+    @staticmethod
+    def _extracted_result(numero, campos, atribuicoes, status=None, inicio_atribuicao="00:05"):
+        linhas = [{
+            "laborcode": atribuicao["laborcode"],
+            "inicio": f"{atribuicao['dia'][8:10]}/{atribuicao['dia'][5:7]}/{atribuicao['dia'][:4]} {inicio_atribuicao}",
+        } for atribuicao in atribuicoes]
+        return resultado_ot(
+            numero, status=status or campos.get("Status da OT", "PREPARED"),
+            inicio_planejado=campos.get("Início planejado", ""),
+            termino_planejado=campos.get("Final planejado", ""),
+            dados_adicionais={"campos_ordem": dict(campos), "atribuicoes": linhas},
+        )
 
     def test_assignment_input_targets_dom_textboxes_for_five_rows(self):
         driver = Mock()
@@ -92,22 +171,23 @@ class BmaPlanningReaderTests(unittest.TestCase):
             {"mao de obra": "", "inicio planejado": ""} for _ in range(5)
         ]}
         campos = {"Início planejado": "", "Final planejado": "", "Status da OT": "PREPARED"}
+        atuais, ordem_datas, salvar_data = self._simulate_date_saves(campos)
 
         with patch.object(self.monitor, "pesquisar_ot"), \
-             patch.object(self.monitor, "_ler_aba_ordem", return_value=campos), \
+             patch.object(self.monitor, "_ler_aba_ordem", side_effect=lambda *_args: dict(atuais)), \
              patch.object(self.monitor, "_ler_grade_aba", side_effect=[preparation, assignment_grid, assignment_grid]), \
-             patch.object(self.monitor, "_fill_general_dates"), \
-             patch.object(self.monitor, "_aguardar_salvamento"), \
+             patch.object(self.monitor, "_salvar_data_planejada", side_effect=salvar_data), \
              patch.object(self.monitor, "_preencher_atribuicao") as preencher, \
              patch.object(self.monitor, "_salvar_e_aguardar"), \
              patch.object(self.monitor, "_conferir_atribuicoes"), \
              patch.object(self.monitor, "extrair_dados_planejamento_ot",
-                          return_value=resultado_ot("RES1", status="PREPARED")):
+                          side_effect=lambda *_args: self._extracted_result("RES1", atuais, assignments)):
             resultado = self.monitor.planejar_ot(self.monitor_id, Mock(), ot)
 
         self.assertEqual([call.args[2] for call in preencher.call_args_list], [0, 1, 2, 3, 4])
         self.assertEqual([call.args[3]["laborcode"] for call in preencher.call_args_list],
                          ["E1", "E2", "E3", "E4", "E5"])
+        self.assertEqual(ordem_datas, ["Final planejado", "Início planejado"])
         self.assertEqual(resultado["situacao_consulta"], "planejada")
 
     def test_more_than_five_laborers_is_rejected_before_writing(self):
@@ -120,7 +200,9 @@ class BmaPlanningReaderTests(unittest.TestCase):
         }
         preparation = {"prefixo": "m1", "colunas": {}, "linhas": [{"quantidade": "6"}]}
         with patch.object(self.monitor, "pesquisar_ot"), \
-             patch.object(self.monitor, "_ler_aba_ordem", return_value={"Início planejado": "", "Final planejado": ""}), \
+             patch.object(self.monitor, "_ler_aba_ordem", return_value={
+                 "Início planejado": "", "Final planejado": "", "Status da OT": "PREPARED",
+             }), \
              patch.object(self.monitor, "_ler_grade_aba", return_value=preparation), \
              patch.object(self.monitor, "_fill_general_dates") as gravar:
             resultado = self.monitor.planejar_ot(self.monitor_id, Mock(), ot)
@@ -130,14 +212,18 @@ class BmaPlanningReaderTests(unittest.TestCase):
         gravar.assert_not_called()
 
     def test_orders_already_planned_in_bma_are_skipped(self):
-        historico = [{"numero_ot": "RES1", "situacao": "planejada"}, {"numero_ot": "RES2", "situacao": "erro"}]
+        historico = [
+            {"numero_ot": "RES1", "situacao": "planejada"},
+            {"numero_ot": "RES2", "situacao": "erro"},
+            {"numero_ot": "RES3", "situacao": "encerrada"},
+        ]
         with patch("services.bma_planning_reader.get_plan", return_value=PLAN), \
              patch("services.bma_planning_reader.listar_situacao_envios_bma", return_value=historico), \
              patch("services.bma_planning_reader.Thread") as thread:
             resultado = self.monitor.enviar_planejamento("plano")
 
-        self.assertEqual(resultado["total"], 2)
-        self.assertEqual([ot["numero_ot"] for ot in thread.call_args.kwargs["args"][1]], ["RES3", "RES2"])
+        self.assertEqual(resultado["total"], 1)
+        self.assertEqual([ot["numero_ot"] for ot in thread.call_args.kwargs["args"][1]], ["RES2"])
 
     def test_reverse_import_starts_read_only_monitor(self):
         candidate_orders = [{"siteid": "RES", "wonum": "RES1"}]
@@ -154,6 +240,99 @@ class BmaPlanningReaderTests(unittest.TestCase):
         self.assertEqual(thread.call_args.kwargs["target"], self.monitor._executar_importacao_planejamento_bma)
         self.assertEqual(thread.call_args.kwargs["args"][2:5], (plan["setores"], plan["inicio"], plan["fim"]))
         bma_service.assert_not_called()
+
+    def test_completed_bma_session_reuses_live_browser_window(self):
+        monitor = BmaPageMonitor()
+        first_id, _ = monitor._nova_sessao_bma({"mode": "open_ot", "status": "completed"})
+        driver = Mock()
+        driver.current_url = "https://workspace.manage.rbmanca4.rosa-maximo-prod.aws.michelin.com/maximo"
+        driver.window_handles = ["window-1"]
+        with monitor._lock:
+            monitor._sessions[first_id]["driver"] = driver
+
+        second_id, reused = monitor._nova_sessao_bma({"mode": "planning_check"}, reutilizar=True)
+
+        self.assertNotEqual(first_id, second_id)
+        self.assertIs(reused, driver)
+
+    def test_selected_planning_check_starts_for_exact_orders_without_period(self):
+        monitor = BmaPageMonitor()
+        selected = [{"siteid": "RES", "wonum": "RES1"}, {"siteid": "RES", "wonum": "RES2"}]
+        with patch("services.bma_planning_reader.Thread") as thread:
+            result = monitor.verificar_planejamento_bma(["RES-TC-NF"], selected)
+
+        state = monitor.get(result["monitor_id"])
+        args = thread.call_args.kwargs["args"]
+        self.assertEqual(state["mode"], "planning_check")
+        self.assertTrue(state["inspection_only"])
+        self.assertEqual(state["selected_orders"], [{**item, "description": ""} for item in selected])
+        self.assertEqual(args[2:5], (["RES-TC-NF"], "", ""))
+        self.assertEqual(args[6], [{**item, "description": ""} for item in selected])
+
+    def test_selected_planning_lookup_reads_selected_orders_directly(self):
+        monitor = BmaPageMonitor()
+        selected = [{"siteid": "RES", "wonum": "RES1"}]
+        with patch("services.bma_page_monitor.Thread"):
+            monitor_id, _ = monitor._nova_sessao_bma({
+                "mode": "planning_check", "inspection_only": True, "plan_id": None,
+                "selected_orders": selected, "selected_wonums": ["RES1"],
+                "queue_total": 1, "processadas": 0, "com_erro": 0, "resultados": [],
+            }, reutilizar=False)
+        driver = Mock()
+        result = resultado_ot(
+            "RES1", data_planejada="2026-11-04",
+            dados_adicionais={"atribuicoes": [{"laborcode": "E1", "inicio": "04/11/2026 08:00"}]},
+        )
+
+        with patch.object(monitor, "iniciar_firefox_bma", return_value=(driver, False)), \
+             patch.object(monitor, "acessar_rastreamento_ordem"), \
+             patch.object(monitor, "pesquisar_ot") as search, \
+             patch.object(monitor, "extrair_dados_planejamento_ot", return_value=result), \
+             patch("services.bma_planning_reader.BMAService") as bma_service:
+            monitor._executar_importacao_planejamento_bma(
+                monitor_id, None, ["RES-TC-NF"], "", "", None, selected,
+            )
+
+        state = monitor.get(monitor_id)
+        self.assertEqual(state["status"], "completed")
+        self.assertEqual(state["planned_wonums"], ["RES1"])
+        self.assertNotIn("ordem_bma", result)
+        search.assert_called_once_with(monitor_id, driver, "RES1")
+        bma_service.return_value.coletar_ots_programadas.assert_not_called()
+
+    def test_planning_check_requires_planned_date_and_assigned_labor(self):
+        assigned = resultado_ot("RES1", data_planejada="2026-11-04", dados_adicionais={
+            "atribuicoes": [{"laborcode": "E1", "inicio": "04/11/2026 08:00"}],
+        })
+        missing_date = resultado_ot("RES2", dados_adicionais={
+            "atribuicoes": [{"laborcode": "E1", "inicio": "04/11/2026 08:00"}],
+        })
+        missing_labor = resultado_ot("RES3", data_planejada="2026-11-04", dados_adicionais={"atribuicoes": []})
+
+        self.assertTrue(tem_planejamento_com_mao_de_obra(assigned))
+        self.assertFalse(tem_planejamento_com_mao_de_obra(missing_date))
+        self.assertFalse(tem_planejamento_com_mao_de_obra(missing_labor))
+
+    def test_applying_selected_check_imports_only_selected_scheduled_orders(self):
+        monitor = BmaPageMonitor()
+        selected_result = resultado_ot("RES1", siteid="RES", data_planejada="2026-11-04",
+            dados_adicionais={"atribuicoes": [{"laborcode": "E1", "inicio": "04/11/2026 08:00"}]})
+        selected_without_plan = resultado_ot("RES2", siteid="RES", data_planejada="2026-11-04",
+            dados_adicionais={"atribuicoes": []})
+        unselected_result = resultado_ot("RES3", siteid="RES", data_planejada="2026-11-04",
+            dados_adicionais={"atribuicoes": [{"laborcode": "E1", "inicio": "04/11/2026 08:00"}]})
+        monitor_id, _ = monitor._nova_sessao_bma({
+            "mode": "planning_check", "plan_id": None, "status": "completed",
+            "selected_orders": [{"siteid": "RES", "wonum": "RES1"}, {"siteid": "RES", "wonum": "RES2"}],
+            "resultados": [selected_result, selected_without_plan, unselected_result], "import_applied": False,
+        }, reutilizar=False)
+        imported = {"plano": {"revisao": 2}, "importadas": ["RES1"], "avisos": []}
+
+        with patch("services.bma_planning_reader.import_bma_schedule", return_value=imported) as apply_import:
+            state = monitor.aplicar_importacao_planejamento_bma(monitor_id, "plano")
+
+        self.assertTrue(state["import_applied"])
+        apply_import.assert_called_once_with("plano", [selected_result])
 
     def test_reverse_import_collects_without_applying_to_local_plan(self):
         monitor = BmaPageMonitor()
@@ -175,11 +354,16 @@ class BmaPlanningReaderTests(unittest.TestCase):
              patch.object(monitor, "pesquisar_ot") as search, \
              patch.object(monitor, "extrair_dados_planejamento_ot", return_value=read_result), \
              patch("services.bma_planning_reader.BMAService") as bma_service, \
+             patch("services.bma_planning_reader.listar_ordens_trabalho", return_value=[]), \
+             patch("services.bma_planning_reader.upsert_ordens_trabalho") as update_orders, \
+             patch("services.bma_planning_reader.get_plan", return_value={"revisao": 1}), \
+             patch("services.bma_planning_reader.refresh_plan_orders", return_value={"plano": {"revisao": 2}}), \
              patch("services.bma_planning_reader.import_bma_schedule") as apply_import, \
              patch.object(monitor, "_save_current_order") as save_order, \
              patch.object(monitor, "_fill_general_dates") as fill_dates, \
              patch.object(monitor, "_close_browser"):
             bma_service.return_value.coletar_ots_programadas.return_value = [fresh_order]
+            bma_service.return_value._collect_planning.return_value = ([fresh_order], [])
             monitor._executar_importacao_planejamento_bma(
                 monitor_id, "plano", ["RES-TC-NF"], "2026-11-01", "2026-11-30",
             )
@@ -192,6 +376,9 @@ class BmaPlanningReaderTests(unittest.TestCase):
         self.assertIn("Colocar no cronograma", state["message"])
         access.assert_called_once()
         bma_service.return_value.coletar_ots_programadas.assert_called_once()
+        self.assertIs(bma_service.return_value._collect_planning.call_args.kwargs["driver"], driver)
+        self.assertIs(bma_service.return_value.coletar_ots_programadas.call_args.kwargs["driver"], driver)
+        update_orders.assert_called_once_with([fresh_order], ["RES-TC-NF"])
         search.assert_called_once_with(monitor_id, driver, "RES1")
         self.assertEqual(read_result["status"], "INPRG")
         self.assertEqual(read_result["inicio_planejado"], "2026-11-04T08:00:00-03:00")
@@ -202,7 +389,7 @@ class BmaPlanningReaderTests(unittest.TestCase):
         save_order.assert_not_called()
         fill_dates.assert_not_called()
 
-    def test_planning_send_opens_visible_firefox_by_default_and_keeps_it_open(self):
+    def test_planning_send_opens_visible_edge_by_default_and_keeps_it_open(self):
         monitor = BmaPageMonitor()
         with patch("services.bma_page_monitor.Thread"):
             monitor_id, _ = monitor._nova_sessao_bma({
@@ -437,7 +624,8 @@ class BmaPlanningReaderTests(unittest.TestCase):
         with patch.object(self.monitor, "planejar_ot",
                           side_effect=[FalhaGravacao("OT RES1: falha ao gravar"), resultado_ot("RES3", situacao_consulta="planejada")]), \
              patch.object(self.monitor, "_salvar_captura", return_value=None), \
-             patch.object(self.monitor, "acessar_rastreamento_ordem") as recuperar, \
+             patch.object(self.monitor, "acessar_rastreamento_ordem",
+                          side_effect=BMAServiceError("tela não recuperada")) as recuperar, \
              patch("services.bma_planning_reader.registrar_envio_bma") as historico:
             resultados = self.monitor.processar_ots_do_cronograma(self.monitor_id, Mock(), self.ots[:2])
 
@@ -457,22 +645,70 @@ class BmaPlanningReaderTests(unittest.TestCase):
 
     def test_order_already_matching_plan_is_not_changed(self):
         campos = {
-            "Início planejado": "03/11/2026 00:01", "Final planejado": "05/11/2026 23:59",
+            "Início planejado": "03/11/2026 00:05", "Final planejado": "05/11/2026 23:45",
             "Status da OT": "PREPARED",
         }
         preparacao = {"prefixo": "m1", "colunas": {}, "linhas": [{"quantidade": "2"}]}
         atribuicoes = {"prefixo": "m2", "colunas": {}, "linhas": [
-            {"mao de obra": "E2", "inicio planejado": "05/11/2026 00:01"},
-            {"mao de obra": "E1", "inicio planejado": "03/11/2026 00:01"},
+            {"mao de obra": "E2", "inicio planejado": "05/11/2026 00:05"},
+            {"mao de obra": "E1", "inicio planejado": "03/11/2026 00:05"},
         ]}
+        assignments = self.ots[0]["planejamento"]["atribuicoes"]
         with patch.object(self.monitor, "pesquisar_ot"), \
              patch.object(self.monitor, "_ler_aba_ordem", return_value=campos), \
-             patch.object(self.monitor, "_ler_grade_aba", side_effect=[preparacao, atribuicoes]), \
+             patch.object(self.monitor, "_ler_grade_aba", side_effect=[preparacao, atribuicoes, atribuicoes]), \
              patch.object(self.monitor, "_fill_general_dates") as gravar:
             resultado = self.monitor.planejar_ot(self.monitor_id, Mock(), self.ots[0])
 
         self.assertEqual(resultado["situacao_consulta"], "ja_planejada")
         gravar.assert_not_called()
+
+    def test_existing_final_is_saved_before_a_divergent_start(self):
+        campos = {
+            "Início planejado": "02/11/2026 16:17", "Final planejado": "05/11/2026 12:00",
+            "Status da OT": "PREPARED",
+        }
+        atuais, ordem_datas, salvar_data = self._simulate_date_saves(campos)
+        preparacao = {"prefixo": "m1", "colunas": {}, "linhas": [{"quantidade": "2"}]}
+        atribuicoes = {"prefixo": "m2", "colunas": {}, "linhas": [
+            {"mao de obra": "E1", "inicio planejado": "03/11/2026 00:05"},
+            {"mao de obra": "E2", "inicio planejado": "05/11/2026 00:05"},
+        ]}
+        expected_assignments = self.ots[0]["planejamento"]["atribuicoes"]
+        with patch.object(self.monitor, "pesquisar_ot"), \
+             patch.object(self.monitor, "_ler_aba_ordem", side_effect=lambda *_args: dict(atuais)), \
+             patch.object(self.monitor, "_ler_grade_aba", side_effect=[preparacao, atribuicoes]), \
+             patch.object(self.monitor, "_salvar_data_planejada", side_effect=salvar_data), \
+             patch.object(self.monitor, "_conferir_atribuicoes"), \
+             patch.object(self.monitor, "extrair_dados_planejamento_ot",
+                          side_effect=lambda *_args: self._extracted_result("RES1", atuais, expected_assignments)):
+            resultado = self.monitor.planejar_ot(self.monitor_id, Mock(), self.ots[0])
+
+        self.assertEqual(ordem_datas, ["Final planejado", "Início planejado"])
+        self.assertEqual(resultado["situacao_consulta"], "planejada")
+
+    def test_extra_assignment_blocks_workflow_status_change(self):
+        fields = {
+            "Início planejado": "03/11/2026 00:05", "Final planejado": "05/11/2026 23:45",
+            "Status da OT": "WFSCH",
+        }
+        preparation = {"prefixo": "m1", "colunas": {}, "linhas": [{"quantidade": "2"}]}
+        assignments = {"prefixo": "m2", "colunas": {}, "linhas": [
+            {"mao de obra": "E1", "inicio planejado": "03/11/2026 00:05"},
+            {"mao de obra": "E2", "inicio planejado": "05/11/2026 00:05"},
+            {"mao de obra": "X9", "inicio planejado": "03/11/2026 00:05"},
+        ]}
+        with patch.object(self.monitor, "pesquisar_ot"), \
+             patch.object(self.monitor, "_ler_aba_ordem", return_value=fields), \
+             patch.object(self.monitor, "_ler_grade_aba", side_effect=[preparation, assignments, assignments, assignments]), \
+             patch.object(self.monitor, "_limpar_atribuicao"), \
+             patch.object(self.monitor, "_salvar_e_aguardar"), \
+             patch.object(self.monitor, "_alterar_status_prepared") as alterar:
+            with self.assertRaises(FalhaGravacao) as failure:
+                self.monitor.planejar_ot(self.monitor_id, Mock(), self.ots[0])
+
+        self.assertIn("matrícula excedente 'X9'", str(failure.exception))
+        alterar.assert_not_called()
 
     def test_in_progress_order_with_dates_and_executor_is_not_rewritten(self):
         campos = {
@@ -499,39 +735,76 @@ class BmaPlanningReaderTests(unittest.TestCase):
             "Início planejado": "02/11/2026 16:17", "Final planejado": "06/11/2026 16:17",
             "Status da OT": "PREPARED",
         }
+        atuais, ordem_datas, salvar_data = self._simulate_date_saves(campos)
         preparacao = {"prefixo": "m1", "colunas": {}, "linhas": [{"quantidade": "2"}]}
         atribuicoes = {"prefixo": "m2", "colunas": {}, "linhas": [
-            {"mao de obra": "E1", "inicio planejado": "03/11/2026 00:01"},
+            {"mao de obra": "E1", "inicio planejado": "03/11/2026 00:05"},
             {"mao de obra": "X9", "inicio planejado": ""},
         ]}
         with patch.object(self.monitor, "pesquisar_ot"), \
-             patch.object(self.monitor, "_ler_aba_ordem", return_value=campos), \
+             patch.object(self.monitor, "_ler_aba_ordem", side_effect=lambda *_args: dict(atuais)), \
              patch.object(self.monitor, "_ler_grade_aba", side_effect=[preparacao, atribuicoes, atribuicoes]), \
-             patch.object(self.monitor, "_fill_general_dates") as gravar, \
-             patch.object(self.monitor, "_aguardar_salvamento"), \
+             patch.object(self.monitor, "_salvar_data_planejada", side_effect=salvar_data), \
              patch.object(self.monitor, "_preencher_atribuicao") as preencher, \
              patch.object(self.monitor, "_salvar_e_aguardar"), \
              patch.object(self.monitor, "_conferir_atribuicoes"), \
              patch.object(self.monitor, "extrair_dados_planejamento_ot",
-                          return_value=resultado_ot("RES1", status="PREPARED")):
+                          side_effect=lambda *_args: self._extracted_result("RES1", atuais, self.ots[0]["planejamento"]["atribuicoes"])):
             resultado = self.monitor.planejar_ot(self.monitor_id, Mock(), self.ots[0])
 
-        gravar.assert_called_once()
-        preencher.assert_called_once_with(self.monitor_id, unittest.mock.ANY, 1, {"laborcode": "E2", "dia": "2026-11-05"},
-                                          matricula=True)
+        self.assertEqual(ordem_datas, ["Final planejado", "Início planejado"])
+        preencher.assert_called_once_with(
+            self.monitor_id, unittest.mock.ANY, 1, {"laborcode": "E2", "dia": "2026-11-05"},
+            matricula=True, inicio_minimo=unittest.mock.ANY,
+        )
         self.assertEqual(resultado["situacao_consulta"], "planejada")
         self.assertIn("matrícula X9 substituída por E2", resultado["erro"])
 
+    def test_assignment_save_recalculating_finish_restores_planned_horizon(self):
+        order_to_plan = self.ots[0]
+        assignments = order_to_plan["planejamento"]["atribuicoes"]
+        campos = {"Início planejado": "", "Final planejado": "", "Status da OT": "PREPARED"}
+        atuais, ordem_datas, salvar_data = self._simulate_date_saves(campos)
+        preparation = {"prefixo": "m1", "colunas": {}, "linhas": [{"quantidade": str(len(assignments))}]}
+        assignment_grid = {"prefixo": "m2", "colunas": {}, "linhas": [
+            {"mao de obra": "", "inicio planejado": ""} for _ in assignments
+        ]}
+        fim_planejado = order_to_plan["planejamento"]["fim"]
+        final_esperado = datetime.fromisoformat(f"{fim_planejado}T23:45").strftime("%d/%m/%Y %H:%M")
+        primeira_data = assignments[0]["dia"]
+        final_recalculado = datetime.fromisoformat(f"{primeira_data}T01:05").strftime("%d/%m/%Y %H:%M")
+
+        def recalcular_final(*_args):
+            atuais["Final planejado"] = final_recalculado
+
+        with patch.object(self.monitor, "pesquisar_ot"), \
+             patch.object(self.monitor, "_ler_aba_ordem", side_effect=lambda *_args: dict(atuais)), \
+             patch.object(self.monitor, "_ler_grade_aba", side_effect=[preparation, assignment_grid, assignment_grid]), \
+             patch.object(self.monitor, "_salvar_data_planejada", side_effect=salvar_data), \
+             patch.object(self.monitor, "_preencher_atribuicao"), \
+             patch.object(self.monitor, "_salvar_e_aguardar", side_effect=recalcular_final), \
+             patch.object(self.monitor, "_conferir_atribuicoes"), \
+             patch.object(self.monitor, "extrair_dados_planejamento_ot",
+                          side_effect=lambda *_args: self._extracted_result(
+                              order_to_plan["numero_ot"], atuais, assignments,
+                          )):
+            resultado = self.monitor.planejar_ot(self.monitor_id, Mock(), order_to_plan)
+
+        self.assertEqual(ordem_datas, ["Final planejado", "Início planejado", "Final planejado"])
+        self.assertEqual(atuais["Final planejado"], final_esperado)
+        self.assertEqual(resultado["situacao_consulta"], "planejada")
+
     def test_existing_dates_and_crew_are_not_rewritten(self):
         campos = {
-            "Início planejado": "03/11/2026 00:01", "Final planejado": "03/11/2026 04:01",
+            "Início planejado": "03/11/2026 00:05", "Final planejado": "05/11/2026 23:45",
             "Status da OT": "PREPARED",
         }
         preparacao = {"prefixo": "m1", "colunas": {}, "linhas": [{"quantidade": "2"}]}
         atribuicoes = {"prefixo": "m2", "colunas": {}, "linhas": [
-            {"mao de obra": "E1", "inicio planejado": "03/11/2026 00:01"},
-            {"mao de obra": "E2", "inicio planejado": "05/11/2026 00:01"},
+            {"mao de obra": "E1", "inicio planejado": "03/11/2026 00:05"},
+            {"mao de obra": "E2", "inicio planejado": "05/11/2026 00:05"},
         ]}
+        expected_assignments = self.ots[0]["planejamento"]["atribuicoes"]
         with patch.object(self.monitor, "pesquisar_ot"), \
              patch.object(self.monitor, "_ler_aba_ordem", return_value=campos), \
              patch.object(self.monitor, "_ler_grade_aba", side_effect=[preparacao, atribuicoes, atribuicoes]), \
@@ -539,7 +812,7 @@ class BmaPlanningReaderTests(unittest.TestCase):
              patch.object(self.monitor, "_aguardar_salvamento"), \
              patch.object(self.monitor, "_conferir_atribuicoes"), \
              patch.object(self.monitor, "extrair_dados_planejamento_ot",
-                          return_value=resultado_ot("RES1", status="PREPARED")):
+                          return_value=self._extracted_result("RES1", campos, expected_assignments)):
             resultado = self.monitor.planejar_ot(self.monitor_id, Mock(), self.ots[0])
 
         gravar.assert_not_called()
@@ -550,30 +823,33 @@ class BmaPlanningReaderTests(unittest.TestCase):
             "Início planejado": "", "Final planejado": "",
             "Status da OT": "PREPARED",
         }
+        atuais, ordem_datas, salvar_data = self._simulate_date_saves(campos)
         preparacao = {"prefixo": "m1", "colunas": {}, "linhas": [{"quantidade": "2"}]}
         atribuicoes = {"prefixo": "m2", "colunas": {}, "linhas": [
-            {"mao de obra": "E1", "inicio planejado": "03/11/2026 00:01"},
-            {"mao de obra": "E2", "inicio planejado": "05/11/2026 00:01"},
+            {"mao de obra": "E1", "inicio planejado": "03/11/2026 00:05"},
+            {"mao de obra": "E2", "inicio planejado": "05/11/2026 00:05"},
         ]}
         with patch.object(self.monitor, "pesquisar_ot"), \
-             patch.object(self.monitor, "_ler_aba_ordem", return_value=campos), \
-             patch.object(self.monitor, "_ler_grade_aba", side_effect=[preparacao, atribuicoes]), \
-             patch.object(self.monitor, "_fill_general_dates"), \
-             patch.object(self.monitor, "_aguardar_salvamento"), \
+                         patch.object(self.monitor, "_ler_aba_ordem", side_effect=lambda *_args: dict(atuais)), \
+                         patch.object(self.monitor, "_ler_grade_aba", side_effect=[preparacao, atribuicoes]), \
+                         patch.object(self.monitor, "_salvar_data_planejada", side_effect=salvar_data), \
              patch.object(self.monitor, "_conferir_atribuicoes"), \
              patch.object(self.monitor, "extrair_dados_planejamento_ot",
                           return_value=resultado_ot("RES1", status="WAPPR")):
             resultado = self.monitor.planejar_ot(self.monitor_id, Mock(), self.ots[0])
 
         self.assertEqual(resultado["situacao_consulta"], "pendente_planejador")
-        self.assertIn("status final WAPPR não é PREPARED", resultado["erro"])
+        self.assertIn("esperado PREPARED; encontrado 'WAPPR'", resultado["erro"])
+        self.assertEqual(ordem_datas, ["Final planejado", "Início planejado"])
 
     def test_labor_quantity_mismatch_goes_to_planner_without_saving(self):
         grade = {"prefixo": "m1", "colunas": {}, "linhas": [{
             "especialidade": "300", "quantidade": "2", "horas normais": "5,83",
         }]}
         with patch.object(self.monitor, "pesquisar_ot"), \
-             patch.object(self.monitor, "_ler_aba_ordem", return_value={"Início planejado": "", "Final planejado": ""}), \
+             patch.object(self.monitor, "_ler_aba_ordem", return_value={
+                 "Início planejado": "", "Final planejado": "", "Status da OT": "PREPARED",
+             }), \
              patch.object(self.monitor, "_ler_grade_aba", return_value=grade), \
              patch.object(self.monitor, "_fill_general_dates") as gravar:
             resultado = self.monitor.planejar_ot(self.monitor_id, Mock(), self.ots[2])
@@ -591,7 +867,9 @@ class BmaPlanningReaderTests(unittest.TestCase):
         }]}
         assignment = {"prefixo": "m2", "colunas": {}, "linhas": []}
         with patch.object(self.monitor, "pesquisar_ot"), \
-             patch.object(self.monitor, "_ler_aba_ordem", return_value={"Início planejado": "", "Final planejado": ""}), \
+             patch.object(self.monitor, "_ler_aba_ordem", return_value={
+                 "Início planejado": "", "Final planejado": "", "Status da OT": "PREPARED",
+             }), \
              patch.object(self.monitor, "_ler_grade_aba", side_effect=[preparation, assignment]), \
              patch.object(self.monitor, "_garantir_linhas_atribuicao", side_effect=BMAServiceError("botão New Row ausente")) as add_row, \
              patch.object(self.monitor, "_fill_general_dates") as gravar:
@@ -616,17 +894,31 @@ class BmaPlanningReaderTests(unittest.TestCase):
         self.assertIn("APPR", resultado["erro"])
         gravar.assert_not_called()
 
-    def test_completed_pm_is_not_rewritten(self):
-        campos = {"Início planejado": "", "Final planejado": "", "Status da OT": "COMP"}
-        with patch.object(self.monitor, "pesquisar_ot"), \
-             patch.object(self.monitor, "_ler_aba_ordem", return_value=campos), \
-             patch.object(self.monitor, "_fill_general_dates") as gravar:
-            resultado = self.monitor.planejar_ot(self.monitor_id, Mock(), self.ots[1])
+    def test_terminal_orders_are_closed_before_date_validation(self):
+        for status in ("COMP", "CLOSE", "CANCEL", "CAN", "CANCELADA"):
+            with self.subTest(status=status):
+                campos = {"Status da OT": status}
+                with patch.object(self.monitor, "pesquisar_ot"), \
+                     patch.object(self.monitor, "_ler_aba_ordem", return_value=campos), \
+                     patch.object(self.monitor, "_fill_general_dates") as gravar:
+                    resultado = self.monitor.planejar_ot(self.monitor_id, Mock(), self.ots[1])
 
-        self.assertEqual(resultado["situacao_consulta"], "pendente_planejador")
-        self.assertEqual(resultado["status"], "COMP")
-        self.assertIn("não será alterada", resultado["erro"])
-        gravar.assert_not_called()
+                self.assertEqual(resultado["situacao_consulta"], "encerrada")
+                self.assertEqual(resultado["status"], status)
+                self.assertEqual(resultado["erro"], "SEM NECESSIDADE DE PLANEJAMENTO")
+                gravar.assert_not_called()
+
+    def test_user_interruption_is_recorded_separately_and_stops_the_batch(self):
+        with patch.object(self.monitor, "planejar_ot", side_effect=LeituraInterrompida("Leitura interrompida pelo usuário.")), \
+             patch("services.bma_planning_reader.registrar_envio_bma"):
+            with self.assertRaises(LeituraInterrompida):
+                self.monitor.processar_ots_do_cronograma(self.monitor_id, Mock(), self.ots[:2])
+
+        state = self.monitor.get(self.monitor_id)
+        self.assertEqual(state["processadas"], 1)
+        self.assertEqual(state["pendentes"], 0)
+        self.assertEqual(state["interrompidas"], 1)
+        self.assertEqual(state["resultados"][0]["situacao_consulta"], "interrompida")
 
     def test_planning_date_comes_from_planned_start_not_execution_window(self):
         campos = {
@@ -642,34 +934,100 @@ class BmaPlanningReaderTests(unittest.TestCase):
         self.assertEqual(resultado["data_planejada"], "03/11/2026")
         self.assertEqual(resultado["janela_execucao"], "01/11/2026 11:00 a 03/11/2026 11:00")
 
+    def test_same_day_maximo_constraint_extends_finish_and_assignment_after_constraint(self):
+        campos = {
+            "Início planejado": "04/12/2026 00:01",
+            "Final planejado": "04/12/2026 21:00",
+            "Status da OT": "PREPARED",
+            "Não iniciar antes de": "04/12/2026 20:00",
+        }
+        ot = {
+            **self.ots[0],
+            "planejamento": {
+                **self.ots[0]["planejamento"],
+                "inicio": "2026-12-04",
+                "fim": "2026-12-04",
+                "atribuicoes": [{"laborcode": "E1", "dia": "2026-12-04"}],
+            },
+        }
+        atuais, ordem_datas, salvar_data = self._simulate_date_saves(campos)
+        preparacao = {"prefixo": "m1", "colunas": {}, "linhas": [{"quantidade": "1"}]}
+        atribuicoes = {"prefixo": "m2", "colunas": {}, "linhas": [
+            {"mao de obra": "E1", "inicio planejado": "04/12/2026 00:01"},
+        ]}
+        expected_assignments = ot["planejamento"]["atribuicoes"]
+        with patch.object(self.monitor, "pesquisar_ot"), \
+             patch.object(self.monitor, "_ler_aba_ordem", side_effect=lambda *_args: dict(atuais)), \
+             patch.object(self.monitor, "_ler_grade_aba", side_effect=[preparacao, atribuicoes, atribuicoes]), \
+             patch.object(self.monitor, "_salvar_data_planejada", side_effect=salvar_data), \
+             patch.object(self.monitor, "_preencher_celula") as preencher_celula, \
+             patch.object(self.monitor, "_salvar_e_aguardar"), \
+             patch.object(self.monitor, "_conferir_atribuicoes"), \
+             patch.object(self.monitor, "extrair_dados_planejamento_ot",
+                          side_effect=lambda *_args: self._extracted_result(
+                              "RES1", atuais, expected_assignments, inicio_atribuicao="20:00",
+                          )):
+            resultado = self.monitor.planejar_ot(self.monitor_id, Mock(), ot)
+
+        self.assertEqual(ordem_datas, ["Final planejado", "Início planejado"])
+        self.assertEqual(atuais["Início planejado"], "04/12/2026 20:00")
+        self.assertEqual(atuais["Final planejado"], "05/12/2026 23:45")
+        self.assertEqual(
+            [call.args[4] for call in preencher_celula.call_args_list if call.args[3] == "inicio planejado"],
+            ["04/12/2026 20:00"],
+        )
+        self.assertEqual(resultado["situacao_consulta"], "planejada")
+
+    def test_planned_start_before_maximo_constraint_on_later_day_is_blocked_without_writes(self):
+        campos = {
+            "Início planejado": "", "Final planejado": "", "Status da OT": "PREPARED",
+            "Não iniciar antes de": "04/11/2026 10:00",
+        }
+        with patch.object(self.monitor, "pesquisar_ot"), \
+             patch.object(self.monitor, "_ler_aba_ordem", return_value=campos), \
+             patch.object(self.monitor, "_fill_general_dates") as gravar, \
+             patch.object(self.monitor, "_ler_grade_aba") as ler_grade:
+            resultado = self.monitor.planejar_ot(self.monitor_id, Mock(), self.ots[0])
+
+        self.assertEqual(resultado["situacao_consulta"], "pendente_planejador")
+        self.assertIn("Não iniciar antes de 04/11/2026 10:00", resultado["erro"])
+        self.assertIn("esperado 03/11/2026 00:05", resultado["erro"])
+        gravar.assert_not_called()
+        ler_grade.assert_not_called()
+
     def test_corrective_wfsch_overwrites_dates_and_routes_workflow(self):
         campos = {"Início planejado": "", "Final planejado": "", "Status da OT": "WFSCH"}
+        atuais, ordem_datas, salvar_data = self._simulate_date_saves(campos)
         preparacao = {"prefixo": "m1", "colunas": {}, "linhas": [{"quantidade": "1"}]}
         atribuicoes = {"prefixo": "m2", "colunas": {}, "linhas": [{"mao de obra": "E1"}]}
         with patch.object(self.monitor, "pesquisar_ot"), \
-             patch.object(self.monitor, "_ler_aba_ordem", return_value=campos), \
+             patch.object(self.monitor, "_ler_aba_ordem", side_effect=lambda *_args: dict(atuais)), \
              patch.object(self.monitor, "_ler_grade_aba", side_effect=[preparacao, atribuicoes, atribuicoes]), \
-             patch.object(self.monitor, "_fill_general_dates") as gravar, \
-             patch.object(self.monitor, "_aguardar_salvamento"), \
+             patch.object(self.monitor, "_salvar_data_planejada", side_effect=salvar_data), \
              patch.object(self.monitor, "_preencher_atribuicao") as preencher, \
              patch.object(self.monitor, "_salvar_e_aguardar"), \
              patch.object(self.monitor, "_conferir_atribuicoes"), \
              patch.object(self.monitor, "_alterar_status_prepared") as rotear, \
              patch.object(self.monitor, "extrair_dados_planejamento_ot",
-                          return_value=resultado_ot("RES3", status="PREPARED")):
+                          side_effect=lambda *_args: self._extracted_result(
+                              "RES3", {**atuais, "Status da OT": "PREPARED"},
+                              self.ots[1]["planejamento"]["atribuicoes"],
+                          )):
             resultado = self.monitor.planejar_ot(self.monitor_id, Mock(), self.ots[1])
 
         self.assertEqual(resultado["situacao_consulta"], "planejada")
-        gravar.assert_called_once()
-        preencher.assert_called_once_with(self.monitor_id, unittest.mock.ANY, 0, {"laborcode": "E1", "dia": "2026-11-03"},
-                                          matricula=False)
+        self.assertEqual(ordem_datas, ["Final planejado", "Início planejado"])
+        preencher.assert_called_once_with(
+            self.monitor_id, unittest.mock.ANY, 0, {"laborcode": "E1", "dia": "2026-11-03"},
+            matricula=False, inicio_minimo=unittest.mock.ANY,
+        )
         rotear.assert_called_once()
 
     def test_preventive_wfsch_and_wsch_are_routed_to_prepared(self):
         preparacao = {"prefixo": "m1", "colunas": {}, "linhas": [{"quantidade": "2"}]}
         atribuicoes = {"prefixo": "m2", "colunas": {}, "linhas": [
-            {"mao de obra": "E1", "inicio planejado": "03/11/2026 00:01"},
-            {"mao de obra": "E2", "inicio planejado": "05/11/2026 00:01"},
+            {"mao de obra": "E1", "inicio planejado": "03/11/2026 00:05"},
+            {"mao de obra": "E2", "inicio planejado": "05/11/2026 00:05"},
         ]}
         for status in ("WFSCH", "WSCH"):
             with self.subTest(status=status):
@@ -678,47 +1036,111 @@ class BmaPlanningReaderTests(unittest.TestCase):
                     "Final planejado": "",
                     "Status da OT": status,
                 }
+                atuais, ordem_datas, salvar_data = self._simulate_date_saves(campos)
                 with patch.object(self.monitor, "pesquisar_ot"), \
-                     patch.object(self.monitor, "_ler_aba_ordem", return_value=campos), \
+                     patch.object(self.monitor, "_ler_aba_ordem", side_effect=lambda *_args: dict(atuais)), \
                      patch.object(self.monitor, "_ler_grade_aba", side_effect=[preparacao, atribuicoes]), \
-                     patch.object(self.monitor, "_fill_general_dates"), \
-                     patch.object(self.monitor, "_aguardar_salvamento"), \
+                     patch.object(self.monitor, "_salvar_data_planejada", side_effect=salvar_data), \
                      patch.object(self.monitor, "_preencher_atribuicao") as preencher, \
                      patch.object(self.monitor, "_conferir_atribuicoes"), \
                      patch.object(self.monitor, "_alterar_status_prepared") as rotear, \
                      patch.object(self.monitor, "extrair_dados_planejamento_ot",
-                                  return_value=resultado_ot("RES1", status="PREPARED")):
+                                  side_effect=lambda *_args: self._extracted_result(
+                                      "RES1", {**atuais, "Status da OT": "PREPARED"},
+                                      self.ots[0]["planejamento"]["atribuicoes"],
+                                  )):
                     resultado = self.monitor.planejar_ot(self.monitor_id, Mock(), self.ots[0])
 
                 self.assertEqual(resultado["situacao_consulta"], "planejada")
                 self.assertEqual(resultado["status"], "PREPARED")
+                self.assertEqual(ordem_datas, ["Final planejado", "Início planejado"])
                 preencher.assert_not_called()
                 rotear.assert_called_once_with(self.monitor_id, unittest.mock.ANY, "RES1")
 
-    def test_complete_order_is_planned_without_status_change(self):
-        preparacao = {"prefixo": "m1", "colunas": {}, "linhas": [{"quantidade": "2"}]}
-        atribuicoes = {"prefixo": "m2", "colunas": {}, "linhas": [
-            {"mao de obra": "E1", "inicio planejado": ""},
-            {"mao de obra": "E2", "inicio planejado": ""},
+    def test_canonical_planning_times_are_preserved_after_prepared_and_complete(self):
+        ot = self.ots[0]
+        plano = ot["planejamento"]
+        atribuicoes = plano["atribuicoes"]
+
+        def format_day(day, time):
+            return f"{day[8:10]}/{day[5:7]}/{day[:4]} {time}"
+
+        preparacao = {"prefixo": "m1", "colunas": {}, "linhas": [{"quantidade": str(len(atribuicoes))}]}
+        grade_atribuicoes = {"prefixo": "m2", "colunas": {}, "linhas": [
+            {"mao de obra": atribuicao["laborcode"],
+             "inicio planejado": format_day(atribuicao["dia"], "00:05")}
+            for atribuicao in atribuicoes
         ]}
+        campos_base = {
+            "Início planejado": format_day(plano["inicio"], "00:05"),
+            "Final planejado": format_day(plano["fim"], "23:45"),
+        }
+
         for status in ("PREPARED", "WFSCH", "WSCH"):
             with self.subTest(status=status), \
                  patch.object(self.monitor, "pesquisar_ot"), \
                  patch.object(self.monitor, "_ler_aba_ordem", return_value={
-                     "Início planejado": "03/11/2026 10:00",
-                     "Final planejado": "05/11/2026 12:00", "Status da OT": status,
+                     **campos_base, "Status da OT": status,
                  }), \
-                 patch.object(self.monitor, "_ler_grade_aba", side_effect=[preparacao, atribuicoes]), \
+                 patch.object(self.monitor, "_ler_grade_aba", side_effect=[preparacao, grade_atribuicoes, grade_atribuicoes]), \
                  patch.object(self.monitor, "_fill_general_dates") as gravar, \
                  patch.object(self.monitor, "_preencher_atribuicao") as preencher, \
-                 patch.object(self.monitor, "_alterar_status_prepared") as alterar:
-                resultado = self.monitor.planejar_ot(self.monitor_id, Mock(), self.ots[0])
+                 patch.object(self.monitor, "_conferir_atribuicoes"), \
+                 patch.object(self.monitor, "_alterar_status_prepared") as alterar, \
+                 patch.object(self.monitor, "extrair_dados_planejamento_ot",
+                              side_effect=lambda *_args: self._extracted_result(
+                                  ot["numero_ot"], {**campos_base, "Status da OT": "PREPARED"}, atribuicoes,
+                              )):
+                resultado = self.monitor.planejar_ot(self.monitor_id, Mock(), ot)
 
-            self.assertEqual(resultado["situacao_consulta"], "ja_planejada")
-            self.assertEqual(resultado["status"], status)
             gravar.assert_not_called()
             preencher.assert_not_called()
-            alterar.assert_not_called()
+            if status == "PREPARED":
+                self.assertEqual(resultado["situacao_consulta"], "ja_planejada")
+                self.assertEqual(resultado["status"], "PREPARED")
+                alterar.assert_not_called()
+            else:
+                self.assertEqual(resultado["situacao_consulta"], "planejada")
+                alterar.assert_called_once_with(self.monitor_id, unittest.mock.ANY, ot["numero_ot"])
+
+    def test_prepared_order_with_missing_assignment_date_is_not_already_planned(self):
+        ot = self.ots[0]
+        plano = ot["planejamento"]
+        atribuicoes = plano["atribuicoes"]
+
+        def format_day(day, time):
+            return f"{day[8:10]}/{day[5:7]}/{day[:4]} {time}"
+
+        preparacao = {"prefixo": "m1", "colunas": {}, "linhas": [{"quantidade": str(len(atribuicoes))}]}
+        linhas = [
+            {"mao de obra": atribuicao["laborcode"],
+             "inicio planejado": format_day(atribuicao["dia"], "00:05")}
+            for atribuicao in atribuicoes
+        ]
+        linhas[0]["inicio planejado"] = ""
+        grade_atribuicoes = {"prefixo": "m2", "colunas": {}, "linhas": linhas}
+        campos = {
+            "Início planejado": format_day(plano["inicio"], "00:05"),
+            "Final planejado": format_day(plano["fim"], "23:45"),
+            "Status da OT": "PREPARED",
+        }
+        expected_assignments = self.ots[0]["planejamento"]["atribuicoes"]
+
+        with patch.object(self.monitor, "pesquisar_ot"), \
+             patch.object(self.monitor, "_ler_aba_ordem", return_value=campos), \
+             patch.object(self.monitor, "_ler_grade_aba",
+                          side_effect=[preparacao, grade_atribuicoes, grade_atribuicoes]), \
+             patch.object(self.monitor, "_fill_general_dates") as gravar, \
+             patch.object(self.monitor, "_preencher_atribuicao") as preencher, \
+             patch.object(self.monitor, "_salvar_e_aguardar"), \
+             patch.object(self.monitor, "_conferir_atribuicoes"), \
+             patch.object(self.monitor, "extrair_dados_planejamento_ot",
+                          return_value=self._extracted_result(ot["numero_ot"], campos, expected_assignments)):
+            resultado = self.monitor.planejar_ot(self.monitor_id, Mock(), ot)
+
+        self.assertNotEqual(resultado["situacao_consulta"], "ja_planejada")
+        gravar.assert_not_called()
+        preencher.assert_called_once()
 
     def test_prepared_status_menu_confirms_dialog_and_checks_result(self):
         driver = Mock()

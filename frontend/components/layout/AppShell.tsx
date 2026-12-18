@@ -2,11 +2,10 @@ import Link from "next/link";
 import { useRouter } from "next/router";
 import { useEffect, useState, type ReactNode } from "react";
 import { AnimatePresence, MotionConfig, motion } from "framer-motion";
-import { ClipboardList, Ellipsis, History, House, Info, Menu, Monitor, RefreshCw, X, type LucideIcon } from "lucide-react";
-import AssetImage from "@/components/ui/AssetImage";
+import { CalendarSearch, ClipboardList, Ellipsis, History, House, Info, LoaderCircle, Menu, Monitor, RefreshCw, X, type LucideIcon } from "lucide-react";
 import ThemeSwitcher from "@/components/theme/ThemeSwitcher";
 import NfeReportButton from "@/components/NfeReportButton";
-import { APP_BRAND, BRAND_ASSETS } from "@/config/brand-assets";
+import { APP_BRAND } from "@/config/brand-assets";
 import { useTheme } from "@/providers/ThemeProvider";
 import { cn } from "@/lib/utils";
 
@@ -73,8 +72,10 @@ function NavLinks({ pathname, onNavigate, vertical }: { pathname: string; onNavi
   );
 }
 
-function MichelinHeader({ pathname }: { pathname: string }) {
+function MichelinHeader({ pathname, showScheduleTitle }: { pathname: string; showScheduleTitle: boolean }) {
+  const router = useRouter();
   const [menuOpen, setMenuOpen] = useState(false);
+  const [reverseImportBusy, setReverseImportBusy] = useState(false);
   useEffect(() => setMenuOpen(false), [pathname]);
   useEffect(() => {
     if (!menuOpen) return;
@@ -83,12 +84,27 @@ function MichelinHeader({ pathname }: { pathname: string }) {
     return () => document.removeEventListener("keydown", onKey);
   }, [menuOpen]);
 
+  async function startReverseImport() {
+    if (reverseImportBusy) return;
+    const sectorValues = Array.isArray(router.query.setor)
+      ? router.query.setor
+      : router.query.setor
+        ? [router.query.setor]
+        : ["RES-TC-NF"];
+    const sectors = [...new Set(sectorValues.map((sector) => String(sector).trim().toUpperCase()).filter(Boolean))];
+    setReverseImportBusy(true);
+    try {
+      await router.push({ pathname: "/planejamento/busca-bma", query: { setor: sectors } });
+    } finally {
+      setReverseImportBusy(false);
+    }
+  }
+
   return (
-    <header className="relative z-[90] border-b border-header-foreground/10 bg-header text-header-foreground shadow-card">
+    <header className="fixed inset-x-0 top-0 z-[90] border-b border-header-foreground/10 bg-header text-header-foreground">
       <div className="mx-auto flex h-16 w-full max-w-[1920px] items-center gap-4 px-4 sm:px-6">
         <Link href="/" className="flex shrink-0 items-center gap-3 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
           aria-label={`${APP_BRAND.name} · página inicial`}>
-          <AssetImage asset={BRAND_ASSETS.nfeIcon} height={42} priority className="shrink-0 rounded-full bg-white" />
           <span className="hidden border-l border-header-foreground/20 pl-3 leading-tight md:block">
             <span className="block text-[15px] font-semibold tracking-tight">{APP_BRAND.name}</span>
             <span className="block text-[11px] text-header-foreground/70">{APP_BRAND.subtitle}</span>
@@ -97,6 +113,16 @@ function MichelinHeader({ pathname }: { pathname: string }) {
         <span className="hidden rounded-md bg-accent px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-accent-foreground sm:inline">
           {APP_BRAND.context}
         </span>
+        {showScheduleTitle && <div className="hidden min-w-0 flex-1 flex-col justify-center border-l border-header-foreground/20 pl-4 xl:flex">
+          <p className="text-[9px] font-semibold uppercase leading-3 text-accent">Etapa 04 · Montagem do Cronograma</p>
+          <h1 className="truncate text-base font-bold leading-5 text-header-foreground">Monte o cronograma da equipe</h1>
+          <p className="truncate text-[11px] leading-4 text-header-foreground/70">Distribua as OTs entre os executantes e os dias disponíveis do período.</p>
+        </div>}
+        <button type="button" onClick={() => void startReverseImport()} disabled={reverseImportBusy}
+          className="hidden min-h-9 shrink-0 items-center gap-2 rounded-lg border border-accent/50 bg-accent/15 px-3 text-sm font-semibold text-header-foreground transition hover:bg-accent/25 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent xl:inline-flex">
+          {reverseImportBusy ? <LoaderCircle size={16} className="animate-spin" /> : <CalendarSearch size={16} />}
+          {reverseImportBusy ? "Preparando..." : "Buscar OTs planejadas no BMA"}
+        </button>
         <nav aria-label="Navegação principal" className="ml-auto hidden lg:block">
           <NavLinks pathname={pathname} />
         </nav>
@@ -118,6 +144,11 @@ function MichelinHeader({ pathname }: { pathname: string }) {
               className="fixed right-0 top-16 z-[90] h-[calc(100vh-4rem)] w-72 max-w-[85vw] border-l border-border bg-surface-elevated p-3 shadow-card lg:hidden"
               initial={{ x: "100%" }} animate={{ x: 0 }} exit={{ x: "100%" }} transition={{ duration: 0.24, ease: [0.2, 0.7, 0.2, 1] }}>
               <p className="px-3 pb-2 pt-1 text-[11px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">{APP_BRAND.subtitle}</p>
+              <button type="button" onClick={() => void startReverseImport()} disabled={reverseImportBusy}
+                className="mb-2 flex min-h-10 w-full items-center gap-2 rounded-lg border border-primary/20 bg-primary/5 px-3 text-sm font-semibold text-foreground">
+                {reverseImportBusy ? <LoaderCircle size={16} className="animate-spin" /> : <CalendarSearch size={16} />}
+                Buscar OTs planejadas no BMA
+              </button>
               <NavLinks pathname={pathname} vertical onNavigate={() => setMenuOpen(false)} />
             </motion.nav>
           </>
@@ -130,14 +161,16 @@ function MichelinHeader({ pathname }: { pathname: string }) {
 export default function AppShell({ children }: { children: ReactNode }) {
   const router = useRouter();
   const { reducedMotion } = useTheme();
+  const showScheduleTitle = router.pathname === "/planejamento"
+    && router.query.etapa === "4" && router.query.fase === "3";
   return (
     <MotionConfig reducedMotion={reducedMotion ? "always" : "user"}>
       <a href="#conteudo" className="sr-only z-[200] rounded-md bg-accent px-3 py-2 text-accent-foreground focus:not-sr-only focus:fixed focus:left-3 focus:top-3">
         Pular para o conteúdo
       </a>
-      <MichelinHeader pathname={router.pathname} />
+      <MichelinHeader pathname={router.pathname} showScheduleTitle={showScheduleTitle} />
       {/* A chave é a rota (sem query) para não remontar a página quando só os parâmetros mudam. */}
-      <motion.div id="conteudo" key={router.pathname} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}
+      <motion.div id="conteudo" key={router.pathname} className="pt-[65px]" initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.26, ease: [0.2, 0.7, 0.2, 1] }}>
         {children}
       </motion.div>

@@ -2,8 +2,8 @@ import Head from "next/head";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { ArrowRight, ListChecks, LoaderCircle, Plus, RefreshCw } from "lucide-react";
-import AssetImage from "@/components/ui/AssetImage";
-import { APP_BRAND, BRAND_ASSETS } from "@/config/brand-assets";
+import BrandSignature from "@/components/BrandSignature";
+import { APP_BRAND } from "@/config/brand-assets";
 import { listWorkPlans, type PlanSummary } from "@/services/pcm";
 import { formatPlanningDate } from "@/utils/laborPlanning";
 
@@ -42,7 +42,7 @@ export default function HomePage() {
               Consulte os rascunhos e cronogramas salvos para continuar o trabalho.
             </p>
           </div>
-          <AssetImage asset={BRAND_ASSETS.planningLogo} height={245} priority className="max-w-full" />
+          <BrandSignature height={245} priority className="max-w-full" />
         </section>
         <section aria-labelledby="programmed-plans-heading">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
@@ -95,7 +95,7 @@ export default function HomePage() {
         </section>
 
         <footer className="mt-auto border-t border-border pt-4 text-xs text-muted-foreground">
-          {APP_BRAND.name} · {APP_BRAND.subtitle}
+          {APP_BRAND.name} · {APP_BRAND.subtitle} · {APP_BRAND.developerRole}: {APP_BRAND.developer}
         </footer>
       </main>
     </>

@@ -6,6 +6,57 @@ import { plannedLabor } from "@/utils/plannedLabor";
 
 export const activityMode = (order: WorkPlan["ordens"][number]) => getWorkType(order) === "E" ? "corretiva" : "pm";
 export const isGalleryBmaStatus = (status: string) => ["PREPARED", "WSCH", "WFSCH"].includes(status.trim().toUpperCase());
+const terminalOrderStatuses = new Set(["CAN", "CANCELADA", "CLOSE", "COMP", "HISTEDIT"]);
+const overduePmStatuses = new Set(["PREPARED", "WFSCH", "WSCH"]);
+function systemDate(value: string): string | null {
+  const raw = value.trim();
+  if (!raw) return null;
+  const dateOnly = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (dateOnly) {
+    const [, year, month, day] = dateOnly;
+    const parsed = new Date(Number(year), Number(month) - 1, Number(day));
+    return parsed.getFullYear() === Number(year) && parsed.getMonth() === Number(month) - 1
+      && parsed.getDate() === Number(day) ? raw : null;
+  }
+  const parsed = new Date(raw);
+  if (!Number.isFinite(parsed.getTime())) return null;
+  return `${parsed.getFullYear().toString().padStart(4, "0")}-${String(parsed.getMonth() + 1).padStart(2, "0")}-${String(parsed.getDate()).padStart(2, "0")}`;
+}
+function currentSystemDate(): string {
+  return systemDate(new Date().toISOString()) ?? "";
+}
+export function isOverduePm(order: WorkPlan["ordens"][number], today = currentSystemDate()): boolean {
+  const status = order.status.trim().toUpperCase();
+  const description = cellText(order, "description").trim();
+  const deadline = systemDate(cellText(order, "fnlconstraint"));
+  const isPmPreventive = ["I", "S"].includes(getWorkType(order)) && /^PM/i.test(description);
+    return isPmPreventive && !terminalOrderStatuses.has(status) && !!deadline && !!today && deadline < today;
+}
+export type OrderPeriodState = "finalized" | "overdue" | "future" | "within" | "unknown";
+export function orderPeriodState(
+  order: WorkPlan["ordens"][number], today = currentSystemDate(),
+): { state: OrderPeriodState; days: number | null; start: string | null; end: string | null } {
+  const status = order.status.trim().toUpperCase();
+  const start = systemDate(cellText(order, "sneconstraint"));
+  const end = systemDate(cellText(order, "fnlconstraint"));
+  const daysBetween = (from: string, to: string) => Math.round(
+    (Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000,
+  );
+
+  if (terminalOrderStatuses.has(status)) return { state: "finalized", days: null, start, end };
+  if (!today) return { state: "unknown", days: null, start, end };
+  if (end && end < today) return { state: "overdue", days: daysBetween(end, today), start, end };
+  if (isOverduePm(order, today)) return { state: "overdue", days: null, start, end };
+  if (!start && !end) return { state: "unknown", days: null, start, end };
+  if (start && start > today) return { state: "future", days: daysBetween(today, start), start, end };
+  return { state: "within", days: end ? daysBetween(today, end) : null, start, end };
+}
+export function isUnexecutedOverduePm(order: WorkPlan["ordens"][number], today = currentSystemDate()): boolean {
+  const status = order.status.trim().toUpperCase();
+  const scheduledStart = systemDate(cellText(order, "schedstart"));
+  return isOverduePm(order, today) && ["PREPARED", "INPRG"].includes(status)
+    && !!scheduledStart && !!today && scheduledStart < today && !!cellText(order, "lead").trim();
+}
 export function activityCategory(order: WorkPlan["ordens"][number]): string {
   if (activityMode(order) === "corretiva") return "corretiva";
   const level = cellText(order, "description").trim().toUpperCase().match(/^PM\s*([123])\b/)?.[1];
@@ -300,6 +351,40 @@ export function planningMetrics(plan: WorkPlan) {
   return { capacity, pm, corrective, remaining: capacity - pm - corrective };
 }
 
+export function planningLoadSummary(plan: WorkPlan) {
+  const metrics = planningMetrics(plan);
+  const groups = {
+    pm: { count: 0, hours: 0, missingHours: 0, scheduled: 0, pending: 0, allocatedHours: metrics.pm },
+    corretiva: { count: 0, hours: 0, missingHours: 0, scheduled: 0, pending: 0, allocatedHours: metrics.corrective },
+  };
+  const scheduled = new Set(plan.blocos.map(block => block.ot));
+  const categories = { pm1: 0, pm2: 0, pm3: 0, other: 0 };
+  const orders = new Map(plan.ordens.map(order => [orderKey(order), order]));
+  let latestBmaSync = "";
+  for (const [key, order] of orders) {
+    const mode = activityMode(order);
+    const group = groups[mode];
+    const requirement = plan.requisitos[key];
+    const hours = requirement?.duracao != null && requirement.duracao > 0 && requirement.pessoas != null && requirement.pessoas > 0
+      ? requirement.duracao * requirement.pessoas : numericField(order, "estlabhrs");
+    group.count += 1;
+    if (hours === null) group.missingHours += 1;
+    else group.hours += hours;
+    if (scheduled.has(key)) group.scheduled += 1;
+    if (!activityPlanningComplete(plan, key)) group.pending += 1;
+    if (mode === "pm") {
+      const category = activityCategory(order);
+      if (category === "pm1" || category === "pm2" || category === "pm3") categories[category] += 1;
+      else categories.other += 1;
+    }
+    if (order.sincronizado_em && Number.isFinite(Date.parse(order.sincronizado_em))
+      && (!latestBmaSync || Date.parse(order.sincronizado_em) > Date.parse(latestBmaSync)))
+      latestBmaSync = order.sincronizado_em;
+  }
+  return { ...metrics, portfolio: groups, categories, scheduled: groups.pm.scheduled + groups.corretiva.scheduled,
+    allocatedHours: metrics.pm + metrics.corrective, latestBmaSync };
+}
+
 export function specialtyWorkload(plan: WorkPlan) {
   type Group = {
     orgid: string; funcao: string; nome: string; ordens: Set<string>;
@@ -391,7 +476,7 @@ export function dropActivity(
 
 export function distributeBatch(
   plan: WorkPlan, keys: string[], personId: string, fromDay = plan.inicio,
-  exactDay = false, crewSelection?: string[],
+  exactDay = false, crewSelection?: string[], startHour?: number, eligibleDays?: string[],
 ) {
   const target = plan.pessoas.find((p) => p.id === personId);
   if (!target) throw new Error("Executante fora da equipe.");
@@ -416,6 +501,7 @@ export function distributeBatch(
       continue;
     }
     const days = [...target.dias].sort().filter((d) => weekStart(d) === activityWeek && d >= fromDay && d >= plan.inicio && d <= plan.fim
+      && (!eligibleDays || eligibleDays.includes(d))
       && (!earliest || d >= earliest)
       && (chosenCrew ? chosenCrew.every((member) => availableDay(plan, member, d)) : availableDay(plan, personId, d)));
     let remaining = Math.max(0, req.duracao - allocatedDuration({ ...plan, blocos: blocks }, key));
@@ -430,12 +516,13 @@ export function distributeBatch(
       const others = plan.pessoas.filter((p) => p.id !== personId && availableDay(plan, p.id, fromDay))
         .sort((a, b) => room(b.id) - room(a.id));
       const crew: string[] = chosenCrew ?? [personId, ...others.map((p) => p.id)].slice(0, req.pessoas);
-      const hours = crew.length === req.pessoas ? Math.round(Math.min(remaining, 8, ...crew.map(room)) * 1e6) / 1e6 : 0;
+      const slotRoom = startHour === undefined ? 8 : availableSlotHours(snapshot, crew, fromDay, startHour);
+      const hours = crew.length === req.pessoas ? Math.round(Math.min(remaining, 8, slotRoom, ...crew.map(room)) * 1e6) / 1e6 : 0;
       if (hours <= 1e-6) {
         messages.push(`${order.wonum}: sem equipe compatível ou espaço diário/semanal para o quadrado escolhido. Nenhum outro dia foi usado.`);
         continue;
       }
-      blocks.push({ id: crypto.randomUUID(), ot: key, dia: fromDay, inicio: 0, horas: hours, executantes: crew });
+      blocks.push({ id: crypto.randomUUID(), ot: key, dia: fromDay, inicio: startHour ?? 0, horas: hours, executantes: crew });
       remaining = Math.round((remaining - hours) * 1e6) / 1e6;
     }
     // First spread at the 8 h/day reference; then allow daily flexibility within each week's capacity.
@@ -449,9 +536,10 @@ export function distributeBatch(
           .sort((a, b) => room(b.id) - room(a.id));
         const crew: string[] = chosenCrew ?? [personId, ...others.map((p) => p.id)].slice(0, req.pessoas);
         if (crew.length !== req.pessoas) continue;
-        const hours = Math.round(Math.min(remaining, ...crew.map(room)) * 1e6) / 1e6;
+        const slotRoom = startHour === undefined ? remaining : availableSlotHours(snapshot, crew, day, startHour);
+        const hours = Math.round(Math.min(remaining, slotRoom, ...crew.map(room)) * 1e6) / 1e6;
         if (hours <= 1e-6) continue;
-        blocks.push({ id: crypto.randomUUID(), ot: key, dia: day, inicio: 0, horas: hours, executantes: crew });
+        blocks.push({ id: crypto.randomUUID(), ot: key, dia: day, inicio: startHour ?? 0, horas: hours, executantes: crew });
         remaining = Math.round((remaining - hours) * 1e6) / 1e6;
       }
     }
@@ -459,4 +547,64 @@ export function distributeBatch(
       messages.push(`${order.wonum}: ${remaining} h pendentes; não cabem na capacidade semanal/equipe/datas disponíveis. Não foram enviadas para outra semana automaticamente.`);
   }
   return { blocos: blocks, mensagens: messages };
+}
+
+export function materializePositionedOrders(plan: WorkPlan): { plan: WorkPlan; messages: string[] } {
+  const placements = [...(plan.posicionamentos ?? [])]
+    .sort((left, right) => left.dia.localeCompare(right.dia) || left.ot.localeCompare(right.ot));
+  if (!placements.length) return { plan, messages: [] };
+
+  let next = plan;
+  const messages: string[] = [];
+  for (const placement of placements) {
+    const order = next.ordens.find((item) => orderKey(item) === placement.ot);
+    if (!order) {
+      messages.push(`${placement.ot}: OT não encontrada na carteira.`);
+      continue;
+    }
+    const prepared = prepareDraggedOrder(next, placement.ot);
+    const requirement = prepared.requisitos[placement.ot];
+    if (!requirement?.duracao) {
+      messages.push(`${order.wonum}: informe a duração na preparação antes de confirmar.`);
+      continue;
+    }
+    if (!requirement.pessoas) {
+      messages.push(`${order.wonum}: informe a quantidade de pessoas antes de confirmar.`);
+      continue;
+    }
+    if (requirement.pessoas !== 1) {
+      messages.push(`${order.wonum}: selecione a equipe completa no cronograma antes de confirmar.`);
+      continue;
+    }
+    if (!prepared.pessoas.some((person) => person.id === placement.executante)) {
+      messages.push(`${order.wonum}: o executante não pertence à equipe do planejamento.`);
+      continue;
+    }
+
+    const allocation = distributeBatch(prepared, [placement.ot], placement.executante,
+      placement.dia, true, [placement.executante]);
+    if (allocation.mensagens.length) {
+      messages.push(...allocation.mensagens);
+      continue;
+    }
+    const candidate = { ...prepared, blocos: allocation.blocos };
+    if (!activityPlanningComplete(candidate, placement.ot)) {
+      messages.push(`${order.wonum}: conclua a alocação das horas e da equipe antes de confirmar.`);
+      continue;
+    }
+    next = { ...candidate, posicionamentos: (prepared.posicionamentos ?? [])
+      .filter((item) => item.ot !== placement.ot) };
+  }
+  return { plan: next, messages };
+}
+
+function availableSlotHours(plan: WorkPlan, crew: string[], day: string, startHour: number): number {
+  const endHour = startHour + 8;
+  if (startHour < 0 || endHour > 24) return 0;
+  return Math.max(0, Math.min(8, ...crew.map((person) => {
+    const firstConflict = plan.blocos.filter((block) => block.dia === day && block.executantes.includes(person)
+      && block.inicio < endHour && block.inicio + block.horas > startHour)
+      .reduce((first, block) => Math.min(first, block.inicio), endHour);
+    return Math.max(0, firstConflict - startHour);
+  })));
 }

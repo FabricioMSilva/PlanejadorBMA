@@ -35,7 +35,7 @@ class OrdemTrabalhoDatabaseTests(unittest.TestCase):
             "job-1",
             status="running",
             etapa="autenticacao",
-            mensagem="Aguardando login/MFA no Firefox.",
+            mensagem="Aguardando login/MFA no Microsoft Edge.",
             pagina=0,
             ots=0,
         )
@@ -54,6 +54,31 @@ class OrdemTrabalhoDatabaseTests(unittest.TestCase):
         self.assertEqual(run["setores"], ["RES-TC-NF"])
         self.assertEqual(len(run["eventos"]), 3)
         self.assertEqual(run["eventos"][-1]["nivel"], "error")
+
+    def test_successful_sync_reconciles_new_updated_and_stale_active_orders(self):
+        stale = {
+            "siteid": "RES", "wonum": "RES0999", "status": "PREPARED",
+            "maintenanceshop": "RES-TC-NF", "description": "Saiu da carteira",
+        }
+        updated = {
+            "siteid": "RES", "wonum": "RES1001", "status": "PREPARED",
+            "maintenanceshop": "RES-TC-NF", "description": "Antes",
+        }
+        database.upsert_ordens_trabalho([stale, updated], ["RES-TC-NF"])
+
+        terminal = {**updated, "status": "COMP", "description": "Fechada"}
+        new_order = {
+            "siteid": "RES", "wonum": "RES2002", "status": "PREPARED",
+            "maintenanceshop": "RES-TC-NF", "description": "Nova",
+        }
+        database.upsert_ordens_trabalho([terminal, new_order], ["RES-TC-NF"])
+        removed = database.reconcile_ordens_trabalho([terminal, new_order], ["RES-TC-NF"])
+
+        self.assertEqual(removed, 1)
+        orders = {order["wonum"]: order for order in database.listar_ordens_trabalho(["RES-TC-NF"])}
+        self.assertNotIn("RES0999", orders)
+        self.assertEqual(orders["RES1001"]["status"], "COMP")
+        self.assertEqual(orders["RES2002"]["status"], "PREPARED")
 
     def test_ot_history_combines_creation_requests_and_planning_results_with_filters(self):
         database.registrar_historico_ot(
@@ -75,12 +100,32 @@ class OrdemTrabalhoDatabaseTests(unittest.TestCase):
         self.assertEqual(len(planned), 1)
         self.assertEqual(planned[0]["acao"], "planejada")
 
+    def test_databricks_mirror_uses_wonum_as_primary_key(self):
+        records = [{
+            "siteid": "RES", "wonum": "DB1001", "status": "PREPARED",
+            "maintenanceshop": "RES-TC-NF", "worktype": "I",
+            "description": "Inspeção", "schedstart": "2026-12-21T08:00:00-03:00",
+            "dados": {"Wonum": "DB1001", "Status": "PREPARED", "Maintenanceshop": "RES-TC-NF"},
+        }]
+        self.assertEqual(database.upsert_ordens_trabalho_databricks(records, ["RES-TC-NF"]), 1)
+        self.assertEqual(database.upsert_ordens_trabalho_databricks(records, ["RES-TC-NF"]), 1)
+        with database.get_connection() as conn:
+            rows = conn.execute(
+                "SELECT wonum, siteid, status, maintenanceshop, schedstart FROM ordens_trabalho_databricks WHERE wonum=?",
+                ("DB1001",),
+            ).fetchall()
+            count = conn.execute("SELECT COUNT(*) FROM ordens_trabalho_databricks").fetchone()[0]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(count, 1)
+        self.assertEqual(rows[0]["wonum"], "DB1001")
+        self.assertEqual(rows[0]["status"], "PREPARED")
+
     def test_upsert_preserves_all_fields_and_filters_by_status(self):
         records = [
             {
                 "siteid": "RES",
                 "wonum": "1001",
-                "status": "WSCH",
+                "status": "PREPARED",
                 "maintenanceshop": "RES-TC-NF",
                 "description": "Inspeção preventiva",
                 "customfield": "preservado",
@@ -88,7 +133,7 @@ class OrdemTrabalhoDatabaseTests(unittest.TestCase):
                 "schedstart": {"value": "2026-10-28T08:00:00-03:00"},
                 "sneconstraint": "2026-10-31T23:00:00-04:00",
                 "children": [{"wonum": "RES1004", "parent": "1001", "istask": True}],
-                "wplabor": [{"craft": "270", "quantity": 1, "laborhrs": 40, "orgid": "BR"}],
+                "wplabor": [{"laborcode": "B114376", "craft": "270", "quantity": 1, "laborhrs": 40, "orgid": "BR"}],
             },
             {
                 "siteid": "RES",
@@ -110,7 +155,7 @@ class OrdemTrabalhoDatabaseTests(unittest.TestCase):
         selected_sectors = ["RES-TC-NF", "RES-TC-NC-ELE"]
         self.assertEqual(database.upsert_ordens_trabalho(records, selected_sectors), 3)
         all_orders = database.listar_ordens_trabalho(selected_sectors)
-        planned_orders = database.listar_ordens_trabalho(["RES-TC-NF"], ["WSCH"])
+        planned_orders = database.listar_ordens_trabalho(["RES-TC-NF"], ["PREPARED"])
 
         self.assertEqual(len(all_orders), 3)
         self.assertEqual(len(planned_orders), 1)
@@ -137,10 +182,49 @@ class OrdemTrabalhoDatabaseTests(unittest.TestCase):
         self.assertEqual(updated_orders[0]["wonum"], "1001")
         changes = database.listar_alteracoes_ordens_trabalho(["RES-TC-NF"])
         self.assertEqual(len(changes), 1)
-        self.assertEqual(changes[0]["alteracoes"]["status"], {"anterior": "WSCH", "novo": "INPRG"})
+        self.assertEqual(changes[0]["alteracoes"]["status"], {"anterior": "PREPARED", "novo": "INPRG"})
 
         database.upsert_ordens_trabalho(records[:1], ["RES-TC-NF"])
         self.assertEqual(len(database.listar_alteracoes_ordens_trabalho(["RES-TC-NF"])), 1)
+
+    def test_databricks_refresh_preserves_confirmed_bma_assignments(self):
+        database.upsert_ordens_trabalho([{
+            "wonum": "RESKEEP1", "siteid": "RES", "status": "PREPARED",
+            "maintenanceshop": "RES-TC-NF", "worktype": "I", "schedstart": "2026-12-21T08:00:00-03:00",
+            "dados_adicionais": {"atribuicoes": [{"laborcode": "0117309", "inicio": "21/12/2026 08:00"}]},
+            "wplabor": [{"especialidade": "180", "quantidade": "1", "horas normais": "8:00"}],
+            "wplabor_lido_em": "2026-12-18T10:00:00Z",
+        }], ["RES-TC-NF"])
+        database.upsert_ordens_trabalho([{
+            "wonum": "RESKEEP1", "siteid": "RES", "status": "PREPARED",
+            "maintenanceshop": "RES-TC-NF", "worktype": "I", "schedstart": "",
+        }], ["RES-TC-NF"])
+        saved = next(order for order in database.listar_ordens_trabalho(["RES-TC-NF"])
+                     if order["wonum"] == "RESKEEP1")
+        dados = saved["dados"]
+        self.assertEqual(dados["schedstart"], "2026-12-21T08:00:00-03:00")
+        atribuicoes = dados["dados_adicionais"]["atribuicoes"]
+        self.assertEqual(atribuicoes[0]["laborcode"], "0117309")
+        self.assertEqual(dados["wplabor"][0]["especialidade"], "180")
+        self.assertEqual(dados["wplabor_lido_em"], "2026-12-18T10:00:00Z")
+
+    def test_selected_planning_check_persists_scheduled_dates_and_assignments(self):
+        database.upsert_ordens_trabalho([{
+            "wonum": "RESCHECK1", "siteid": "RES", "status": "PREPARED",
+            "maintenanceshop": "RES-TC-NF", "worktype": "I", "dados": {},
+        }], ["RES-TC-NF"])
+        applied = database.aplicar_verificacoes_planejamento_bma([{
+            "siteid": "RES", "numero_ot": "RESCHECK1", "situacao_consulta": "sucesso",
+            "inicio_planejado": "01/12/2026 00:01", "termino_planejado": "01/12/2026 01:01",
+            "dados_adicionais": {"atribuicoes": [{"laborcode": "0117309", "inicio": "01/12/2026 00:01"}]},
+        }])
+        self.assertEqual(applied, 1)
+        saved = next(order for order in database.listar_ordens_trabalho(["RES-TC-NF"])
+                     if order["wonum"] == "RESCHECK1")
+        dados = saved["dados"]
+        self.assertEqual(dados["schedstart"], "01/12/2026 00:01")
+        self.assertEqual(dados["schedfinish"], "01/12/2026 01:01")
+        self.assertEqual(dados["dados_adicionais"]["atribuicoes"][0]["laborcode"], "0117309")
 
     def test_preparation_labor_survives_oslc_refresh_without_relation_rows(self):
         record = {
@@ -197,6 +281,38 @@ class OrdemTrabalhoDatabaseTests(unittest.TestCase):
 
 
 class BMAOSLCTests(unittest.TestCase):
+    def test_ronda_reconciliation_query_includes_completed_and_closed_orders(self):
+        query = parse_qs(urlparse(BMAService._ronda_reconciliation_query_url()).query)
+        where = query["oslc.where"][0]
+
+        self.assertNotIn('status!="COMP"', where)
+        self.assertNotIn('status!="CLOSE"', where)
+        self.assertIn('status!="CAN"', where)
+        self.assertIn('maintenanceshop="RES-TC-NF"', where)
+        self.assertIn('worktype="T"', where)
+
+    def test_ronda_reconciliation_collector_keeps_comp_close_and_filters_non_nfe_orders(self):
+        service = BMAService()
+        valid = {
+            "siteid": "RES", "maintenanceshop": "RES-TC-NF", "worktype": "T",
+            "status": "WAPPR", "istask": False, "description": "SITE-NFE-Analise quimica",
+        }
+        records = [
+            valid,
+            {**valid, "wonum": "RESCOMP", "status": "COMP"},
+            {**valid, "wonum": "RESCLOSE", "status": "CLOSE"},
+            {**valid, "status": "CAN"},
+            {**valid, "maintenanceshop": "OTHER"},
+            {**valid, "worktype": "PM"},
+            {**valid, "description": "OUTRA OT"},
+        ]
+
+        with patch.object(service, "_fetch_payload", return_value={"member": records}), \
+             patch.object(service, "_complete_planned_labor"):
+            result = service.coletar_ots_ronda_reconciliacao(object())
+
+        self.assertEqual(result, [valid, records[1], records[2]])
+
     def test_select_includes_preparation_fields_without_wildcard(self):
         query = parse_qs(urlparse(BMAService._initial_query_url(["RES-TC-NF"])).query)
         fields = set(query["oslc.select"][0].split(","))
@@ -206,7 +322,10 @@ class BMAOSLCTests(unittest.TestCase):
             "parent", "haschildren", "estlabhrs", "estdur", "istask",
         }.issubset(fields))
         self.assertNotIn("*", fields)
-        self.assertIn("wplabor{wplaborid,craft,orgid,quantity,laborhrs,skilllevel}", query["oslc.select"][0])
+        self.assertIn(
+            "wplabor{wplaborid,laborcode,personid,craft,orgid,quantity,laborhrs,skilllevel}",
+            query["oslc.select"][0],
+        )
 
     def test_wait_for_work_tracking_clicks_primary_login_button_in_background(self):
         service = BMAService()
@@ -332,7 +451,7 @@ class BMAOSLCTests(unittest.TestCase):
         }]
         terminal = {
             "siteid": "RES", "wonum": "RES1001", "status": "COMP",
-            "maintenanceshop": "RES-TC-NF", "woclass": "WORKORDER",
+            "maintenanceshop": "RES-TC-NF",
         }
         unexpected_terminal = {**terminal, "wonum": "RES2000"}
         with (

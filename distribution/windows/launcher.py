@@ -8,12 +8,28 @@ import re
 import secrets
 import socket
 import subprocess
+import shutil
 import sys
 import tempfile
 import threading
 import time
 import urllib.request
 import webbrowser
+
+REQUIRED_RUNTIME_FILES = (
+    "runtime/node.exe", "frontend/server.js", "browser/msedgedriver.exe",
+)
+REQUIRED_DATA_FILES = (
+    "database/data/funcionario.json",
+    "database/data/bma_intranet.db",
+    "database/data/modelo_anomalias.xlsx",
+    "database/data/modelo_invalido.xlsx",
+    "database/catalogos/especialidades.json",
+    "database/catalogos/especialidades.xlsx",
+    "database/catalogos/turnos-2026.json",
+    "database/catalogos/turnos-2026.pdf",
+    "database/catalogos/regras_rondas.json",
+)
 
 
 def user_data_dir():
@@ -59,13 +75,13 @@ def wait_ready(processes, url, token=None, timeout=90):
 def desktop_environment(root, data, backend_port, frontend_port):
     environment = dict(os.environ)
     for key in list(environment):
-        if key.startswith(("BMA_", "NEXT_PUBLIC_")) or key in ("NODE_OPTIONS", "NODE_PATH", "PYTHONPATH", "PYTHONHOME"):
+        if key.startswith(("BMA_", "NEXT_PUBLIC_", "DATABRICKS_PROFILE")) or key in ("NODE_OPTIONS", "NODE_PATH", "PYTHONPATH", "PYTHONHOME"):
             environment.pop(key, None)
     environment.update({
         "BMA_DESKTOP": "1", "BMA_DATA_DIR": str(data),
-        "BMA_FIREFOX_PROFILE": str(data / "FirefoxProfile"),
-        "BMA_FIREFOX_BINARY": str(root / "browser" / "firefox" / "firefox.exe"),
-        "BMA_GECKODRIVER": str(root / "browser" / "geckodriver.exe"),
+        "BMA_BROWSER": "edge",
+        "BMA_EDGE_PROFILE": str(data / "EdgeProfile"),
+        "BMA_EDGEDRIVER": str(root / "browser" / "msedgedriver.exe"),
         "BMA_DESKTOP_TOKEN": secrets.token_urlsafe(32),
         "BMA_BACKEND_PORT": str(backend_port), "PORT": str(frontend_port),
         "HOSTNAME": "127.0.0.1", "NODE_ENV": "production", "NEXT_TELEMETRY_DISABLED": "1",
@@ -75,19 +91,33 @@ def desktop_environment(root, data, backend_port, frontend_port):
 
 
 def validate_payload(root):
-    required_files = (
-        "runtime/node.exe", "frontend/server.js", "browser/firefox/firefox.exe",
-        "browser/geckodriver.exe",
-    )
-    for relative in required_files:
+    bundle_roots = (root, Path(getattr(sys, "_MEIPASS", root / "_internal")), root / "_internal")
+    for relative in REQUIRED_RUNTIME_FILES:
         if not (root / relative).is_file():
             raise RuntimeError(f"Arquivo do aplicativo ausente: {relative}. Reinstale o Planning & Scheduling.")
-    employee_reference = Path("database/data/funcionario.json")
+    for relative in REQUIRED_DATA_FILES:
+        if not any((bundle_root / relative).is_file() for bundle_root in bundle_roots):
+            raise RuntimeError(f"Arquivo de dados ausente: {relative}. Recrie o instalador.")
+
+
+def seed_user_data_from_bundle(root, data):
     bundle_roots = (root, Path(getattr(sys, "_MEIPASS", root / "_internal")), root / "_internal")
-    if not any((bundle_root / employee_reference).is_file() for bundle_root in bundle_roots):
-        raise RuntimeError(
-            f"Arquivo do aplicativo ausente: {employee_reference.as_posix()}. Reinstale o Planning & Scheduling."
-        )
+    source = next((bundle_root / "database" / "data" for bundle_root in bundle_roots
+                   if (bundle_root / "database" / "data").is_dir()), None)
+    if source is None:
+        raise RuntimeError("Os dados iniciais do aplicativo não estão no instalador.")
+    destination = data / "database" / "data"
+    copied = 0
+    for source_file in source.rglob("*"):
+        if not source_file.is_file():
+            continue
+        target = destination / source_file.relative_to(source)
+        if target.exists():
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source_file, target)
+        copied += 1
+    return copied
 
 
 def run_backend():
@@ -134,7 +164,7 @@ def self_test(root, report):
         pd.DataFrame({"check": [1]}).to_excel(spreadsheet, index=False, engine="openpyxl")
         spreadsheet.seek(0)
         assert pd.read_excel(spreadsheet, engine="openpyxl").iloc[0, 0] == 1
-        profile = data / "FirefoxProfile"
+        profile = data / "EdgeProfile"
         profile.mkdir()
         (profile / "authenticated.marker").touch()
         browser = BMAService()._create_browser(headless=True)
@@ -145,7 +175,7 @@ def self_test(root, report):
         finally:
             browser.quit()
         report.write_text(json.dumps({"ok": True, "sqlite": True, "catalogs": True,
-                                      "pdf": True, "excel": True, "firefox": browser_version}), encoding="utf-8")
+                                      "pdf": True, "excel": True, "edge": browser_version}), encoding="utf-8")
 
 
 def smoke_test(url, backend_url, token, report):
@@ -190,6 +220,9 @@ def run_desktop(root, data, report=None):
     try:
         validate_payload(root)
         if report is None:
+            seeded_files = seed_user_data_from_bundle(root, data)
+            logging.info("Dados iniciais copiados para o perfil do usuario: %s arquivo(s).", seeded_files)
+        if report is None:
             mutex, first = acquire_instance()
         if not first:
             try:
@@ -199,7 +232,7 @@ def run_desktop(root, data, report=None):
                 if not re.fullmatch(r"http://127\.0\.0\.1:\d+", url):
                     raise ValueError("Invalid local URL")
                 if read_json(f"{url}/api/desktop/api/health")["status"] == "online":
-                    webbrowser.open(f"{url}/planejamento")
+                    webbrowser.open(url)
                     return
             except (OSError, ValueError, KeyError):
                 alert("O Planning & Scheduling ja esta iniciando. Aguarde alguns instantes.")
@@ -230,7 +263,7 @@ def run_desktop(root, data, report=None):
             smoke_test(url, backend_url, environment["BMA_DESKTOP_TOKEN"], report)
             return
         state.write_text(json.dumps({"url": url}), encoding="utf-8")
-        open_app = lambda: webbrowser.open(f"{url}/planejamento")
+        open_app = lambda: webbrowser.open(url)
 
         def authenticate():
             try:

@@ -18,7 +18,7 @@ export default function NfeReportButton({ compact = false }: { compact?: boolean
     if (active.current) return;
     active.current = true;
     setBusy(true); setError("");
-    setMessage("Atualizando RES-TC-NF no BMA. Conclua o login/MFA no Firefox, se solicitado.");
+    setMessage("Atualizando RES-TC-NF no BMA. Conclua o login/MFA no Microsoft Edge, se solicitado.");
     try {
       const { job_id: jobId } = await sincronizarOrdensTrabalho(["RES-TC-NF"]);
       while (mounted.current) {
@@ -51,7 +51,7 @@ export default function NfeReportButton({ compact = false }: { compact?: boolean
       {busy ? <Loader2 size={16} className="animate-spin" /> : <FileSpreadsheet size={16} />}
       {busy ? "Atualizando BMA · Excel NFE..." : "Atualizar BMA e gerar Excel NFE"}
     </button>
-    {message && <p role="status" className="mt-2 text-xs text-sky-200">{message}</p>}
-    {error && <p role="alert" className="mt-2 text-xs text-red-300">{error}</p>}
+    {message && <p role="status" className="mt-2 text-xs text-info">{message}</p>}
+    {error && <p role="alert" className="mt-2 text-xs text-danger">{error}</p>}
   </div>;
 }

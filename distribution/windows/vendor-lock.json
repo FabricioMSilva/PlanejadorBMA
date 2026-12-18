@@ -1,15 +1,9 @@
 {
-  "firefox": {
-    "version": "153.6.0esr",
-    "url": "https://archive.mozilla.org/pub/firefox/releases/153.6.0esr/win64/pt-BR/Firefox%20Setup%20153.6.0esr.exe",
-    "algorithm": "SHA512",
-    "hash": "bc681950298655c7fee383d9e8ad59802671bffa8d512121f55c072280b6e43e563b6b8524a97ae2d82a6bc702ccbeba19a30d0c817e2c1428f9fbcf696b9b08"
-  },
-  "geckodriver": {
-    "version": "0.37.1",
-    "url": "https://github.com/mozilla/geckodriver/releases/download/v0.37.1/geckodriver-v0.37.1-win64.zip",
+  "edgedriver": {
+    "version": "158.0.4370.61",
+    "url": "https://msedgedriver.microsoft.com/158.0.4370.61/edgedriver_win64.zip",
     "algorithm": "SHA256",
-    "hash": "dfed9315abe8d2fbc1b6161a2ee8002452e79cf05ee92fdc653a4e26bc35edd8"
+    "hash": "97EF03912A1308FE860711490BF71A03CB0C03E3AEFC51C59F938F9B74677ED2"
   },
   "sevenzipBootstrap": {
     "version": "26.05",

@@ -2,9 +2,11 @@ import copy
 import json
 import tempfile
 import unittest
+from datetime import date
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from openpyxl import load_workbook
 
@@ -65,11 +67,136 @@ class PcmPlanningTests(unittest.TestCase):
     def create(self):
         return pcm.create_plan(["RES-PCMTEST"])
 
+    def test_reverse_plan_accepts_one_labor_with_legacy_team_fields(self):
+        legacy_team = {
+            "setores": ["RES-PCMTEST"], "inicio": "2026-12-06", "fim": "2026-12-13",
+            "planejador": "", "executantes": [{
+                "orgid": "BR", "matricula": "TEST1", "funcao": "180", "jornada": "adm",
+                "equipe": None, "ajustes_datas": {}, "inicio_ciclo": None, "ajuste_horas": 0,
+                "ausencias": [], "capacidade": "escala", "dias_disponiveis": None,
+            }],
+        }
+        with patch.object(pcm, "obter_equipe", return_value=legacy_team):
+            doc = pcm.create_reverse_plan(["RES-PCMTEST"], date(2026, 12, 6), date(2026, 12, 13))
+        self.assertEqual(doc["status"], "rascunho")
+        self.assertEqual(len(doc["pessoas"]), 1)
+
+    def test_reverse_plan_is_draft_with_search_period_and_named_team(self):
+        doc = pcm.create_reverse_plan(["RES-PCMTEST"], date(2026, 12, 6), date(2026, 12, 13))
+
+        self.assertEqual(doc["status"], "rascunho")
+        self.assertEqual(doc["inicio"], "2026-12-06")
+        self.assertEqual(doc["fim"], "2026-12-13")
+        self.assertEqual(doc["integracoes"]["bma"], "importacao_reversa")
+        self.assertEqual(doc["ordens"], [])
+        self.assertEqual(doc["blocos"], [])
+        self.assertTrue(doc["pessoas"])
+        self.assertTrue(all(person["nome"] for person in doc["pessoas"]))
+
+    def test_reverse_import_keeps_selected_horizon_and_creates_assignment_blocks(self):
+        doc = pcm.create_reverse_plan(["RES-PCMTEST"], date(2026, 12, 6), date(2026, 12, 13))
+        scheduled = order("PM-REV", schedstart="2026-12-08T08:00:00-03:00",
+                          schedfinish="2026-12-08T09:00:00-03:00")
+        self.orders.append(scheduled)
+        result = pcm.import_bma_schedule(doc["id"], [{
+            "siteid": "RES", "numero_ot": "PM-REV", "situacao_consulta": "sucesso",
+            "ordem_bma": {
+                "siteid": "RES", "wonum": "PM-REV", "status": "PREPARED",
+                "maintenanceshop": "RES-PCMTEST", "worktype": "I", "description": "PM reversa",
+                "schedstart": "2026-12-08T08:00:00-03:00", "schedfinish": "2026-12-08T09:00:00-03:00",
+            },
+            "dados_adicionais": {"atribuicoes": [
+                {"laborcode": "TEST1", "inicio": "08/12/2026 08:00", "horas": "1:00"},
+            ]},
+        }])
+
+        imported = result["plano"]
+        self.assertEqual(imported["inicio"], "2026-12-06")
+        self.assertEqual(imported["fim"], "2026-12-13")
+        self.assertEqual(len(imported["blocos"]), 1)
+        self.assertEqual(imported["blocos"][0]["dia"], "2026-12-08")
+        self.assertTrue(imported["pessoas"])
+
+    def test_workflow_receipts_are_revision_scoped(self):
+        doc = self.create()
+        with self.assertRaises(ValueError):
+            database.registrar_etapa_pcm(doc["id"], doc["revisao"], 6)
+        for stage in (4, 5):
+            database.registrar_etapa_pcm(doc["id"], doc["revisao"], stage)
+        self.assertEqual(set(database.listar_etapas_pcm(doc["id"], doc["revisao"])), {4, 5})
+        saved = pcm.save_plan(doc["id"], change(doc))
+        self.assertEqual(database.listar_etapas_pcm(doc["id"], saved["revisao"]), {})
+        with self.assertRaises(ValueError):
+            database.registrar_etapa_pcm(doc["id"], doc["revisao"], 4)
+
+    def test_workflow_progress_separates_ot_selection_resources_and_schedule(self):
+        doc = self.create()
+        progress = pcm.workflow_progress(doc["id"])
+        self.assertFalse(progress["completed"][1])
+        self.assertFalse(progress["completed"][2])
+        self.assertFalse(progress["completed"][3])
+
+        requirements = copy.deepcopy(doc["requisitos"])
+        requirements["RES:PM1"] = {**requirements["RES:PM1"], "selecionada": True, "na_nuvem": False}
+        selected = pcm.save_plan(doc["id"], change(doc, requisitos=requirements))
+        progress = pcm.workflow_progress(selected["id"])
+
+        self.assertTrue(progress["completed"][1])
+        self.assertTrue(progress["completed"][2])
+        self.assertFalse(progress["completed"][3])
+
+    def test_final_step_is_available_after_sharepoint_publication(self):
+        doc = self.create()
+        key = "RES:PM1"
+        requirements = {**doc["requisitos"], key: {
+            **doc["requisitos"][key], "duracao": 1, "pessoas": 1, "liberada": True,
+            "selecionada": True, "na_nuvem": False,
+        }}
+        blocks = [{"id": "email-schedule", "ot": key, "dia": doc["inicio"], "inicio": 0,
+                   "horas": 1, "executantes": [doc["pessoas"][0]["id"]]}]
+        scheduled = pcm.save_plan(doc["id"], change(
+            doc, requisitos=requirements, blocos=blocks, confirmar=True,
+        ))
+
+        progress = pcm.workflow_progress(scheduled["id"])
+
+        self.assertTrue(progress["completed"][1])
+        self.assertTrue(progress["completed"][2])
+        self.assertTrue(progress["completed"][3])
+        self.assertFalse(progress["completed"][4])
+        self.assertFalse(progress["completed"][5])
+        self.assertFalse(progress["available"][5])
+        database.registrar_etapa_pcm(scheduled["id"], scheduled["revisao"], 6)
+        final_progress = pcm.workflow_progress(scheduled["id"])
+        self.assertTrue(final_progress["completed"][5])
+        self.assertTrue(final_progress["available"][5])
+
     def test_requirement_persists_cloud_defer_flag(self):
         requirement = pcm.Requirement.model_validate({"na_nuvem": True})
 
         self.assertTrue(requirement.na_nuvem)
         self.assertTrue(requirement.model_dump()["na_nuvem"])
+
+    def test_preparer_is_persisted_and_must_belong_to_plan_team(self):
+        doc = self.create()
+
+        saved = pcm.save_plan(doc["id"], change(doc, preparador_id="BR:TEST1"))
+
+        self.assertEqual(saved["preparador_id"], "BR:TEST1")
+        with self.assertRaisesRegex(ValueError, "preparador deve pertencer"):
+            pcm.save_plan(saved["id"], change(saved, preparador_id="BR:OUTSIDE"))
+
+    def test_removing_preparer_from_team_clears_plan_reference(self):
+        doc = self.create()
+        saved = pcm.save_plan(doc["id"], change(doc, preparador_id="BR:TEST2"))
+        next_team = copy.deepcopy(saved["equipe"])
+        next_team["executantes"] = next_team["executantes"][:1]
+
+        updated = pcm.update_plan_team(saved["id"], pcm.PlanTeamChange(
+            revisao=saved["revisao"], equipe=next_team,
+        ))
+
+        self.assertIsNone(updated["preparador_id"])
 
     def test_validate_plan_allows_work_after_bma_finish_constraint(self):
         doc = self.create()
@@ -122,16 +249,49 @@ class PcmPlanningTests(unittest.TestCase):
             pcm.add_orders_to_plan(added["id"], pcm.AddOrders(
                 revisao=added["revisao"], ordens=["RES:PM-CLOSED"],
             ))
-        with self.assertRaisesRegex(ValueError, "WFSCH só pode voltar"):
-            pcm.add_orders_to_plan(added["id"], pcm.AddOrders(
-                revisao=added["revisao"], ordens=["RES:PM-WFSCH"],
-            ))
+        wfsch_added = pcm.add_orders_to_plan(added["id"], pcm.AddOrders(
+            revisao=added["revisao"], ordens=["RES:PM-WFSCH"],
+        ))
+        self.assertIn("RES:PM-WFSCH", wfsch_added["requisitos"])
+        self.assertFalse(wfsch_added["requisitos"]["RES:PM-WFSCH"]["na_nuvem"])
         with self.assertRaisesRegex(ValueError, "não estão mais no banco"):
             pcm.add_orders_to_plan(added["id"], pcm.AddOrders(
-                revisao=added["revisao"], ordens=["RES:PM-NON-PM-TYPE"],
+                revisao=wfsch_added["revisao"], ordens=["RES:PM-NON-PM-TYPE"],
             ))
 
-    def test_add_orders_restores_wfsch_only_when_cloud_deferred(self):
+    def test_selected_orders_are_included_even_when_not_in_legacy_eligible_set(self):
+        selected = order("USER-SELECTED", kind="A", targstartdate="")
+        selected["status"] = "INPRG"
+        self.orders.append(selected)
+        doc = self.create()
+        selected_key = "RES:USER-SELECTED"
+        self.assertNotIn(selected_key, doc["requisitos"])
+
+        updated = pcm.add_selected_orders_to_plan(doc["id"], pcm.AddOrders(
+            revisao=doc["revisao"], ordens=[selected_key],
+        ))
+
+        self.assertEqual(updated["revisao"], doc["revisao"] + 1)
+        self.assertIn(selected_key, {pcm.order_key(item) for item in updated["ordens"]})
+        self.assertTrue(updated["requisitos"][selected_key]["selecionada"])
+        self.assertFalse(updated["requisitos"][selected_key]["na_nuvem"])
+
+    def test_selected_wfsch_order_is_not_treated_as_returning_from_cloud(self):
+        selected = order("USER-SELECTED-WFSCH", kind="I", targstartdate="")
+        selected["status"] = "WFSCH"
+        self.orders.append(selected)
+        doc = self.create()
+        selected_key = "RES:USER-SELECTED-WFSCH"
+        self.assertNotIn(selected_key, doc["requisitos"])
+
+        updated = pcm.add_selected_orders_to_plan(doc["id"], pcm.AddOrders(
+            revisao=doc["revisao"], ordens=[selected_key],
+        ))
+
+        self.assertTrue(updated["requisitos"][selected_key]["selecionada"])
+        self.assertFalse(updated["requisitos"][selected_key]["na_nuvem"])
+
+    def test_add_orders_restores_existing_wfsch_order(self):
         self.orders[0]["status"] = "WFSCH"
         doc = self.create()
         requirements = {**doc["requisitos"], "RES:PM1": {**doc["requisitos"]["RES:PM1"], "na_nuvem": True}}
@@ -175,6 +335,56 @@ class PcmPlanningTests(unittest.TestCase):
         with self.assertRaisesRegex(LookupError, "nao encontrado"):
             pcm.get_person_pdf(saved["id"], saved["revisao"], "BR:UNASSIGNED")
 
+    def test_person_pdf_renders_full_horizon_without_activities(self):
+        doc = self.create()
+
+        pdf = pcm.get_person_pdf(doc["id"], doc["revisao"], doc["pessoas"][0]["id"])
+
+        self.assertTrue(pdf.startswith(b"%PDF"))
+
+    def test_person_pdf_uses_snapshot_without_persisting_changes(self):
+        doc = self.create()
+        person = doc["pessoas"][0]
+        key = "RES:PM1"
+        requirements = {**doc["requisitos"], key: {**doc["requisitos"][key], "duracao": 2, "pessoas": 1}}
+        snapshot = change(doc, requisitos=requirements, blocos=[{
+            "id": "snapshot-block", "ot": key, "dia": doc["inicio"], "inicio": 0,
+            "horas": 2, "executantes": [person["id"]],
+        }])
+
+        with patch("services.pcm_pdf.render_person_schedule", return_value=b"%PDF-snapshot") as render:
+            pdf = pcm.get_person_pdf(doc["id"], doc["revisao"], person["id"], snapshot)
+
+        rendered_plan = render.call_args.args[0]
+        persisted_plan = pcm.get_plan(doc["id"])
+        self.assertEqual(pdf, b"%PDF-snapshot")
+        self.assertEqual(rendered_plan["blocos"][0]["horas"], 2)
+        self.assertEqual(rendered_plan["blocos"][0]["executantes"], [person["id"]])
+        self.assertEqual(persisted_plan["revisao"], doc["revisao"])
+        self.assertEqual(persisted_plan["blocos"], [])
+
+    def test_selected_person_pdfs_zip_uses_snapshot_without_persisting_changes(self):
+        doc = self.create()
+        people = doc["pessoas"]
+        key = "RES:PM1"
+        snapshot = change(doc, requisitos={**doc["requisitos"], key: {
+            **doc["requisitos"][key], "duracao": 2, "pessoas": 1,
+        }}, blocos=[{
+            "id": "zip-snapshot-block", "ot": key, "dia": doc["inicio"], "inicio": 0,
+            "horas": 2, "executantes": [people[0]["id"]],
+        }])
+
+        with patch("services.pcm_pdf.render_person_schedule", side_effect=[b"%PDF-first", b"%PDF-second"]):
+            archive_data = pcm.get_people_pdfs_zip(doc["id"], doc["revisao"],
+                                                   [people[0]["id"], people[1]["id"]], snapshot)
+
+        with ZipFile(BytesIO(archive_data)) as archive:
+            self.assertEqual(len(archive.namelist()), 2)
+            self.assertTrue(all(name.endswith(".pdf") for name in archive.namelist()))
+            self.assertEqual([archive.read(name) for name in archive.namelist()], [b"%PDF-first", b"%PDF-second"])
+        self.assertEqual(pcm.get_plan(doc["id"])["revisao"], doc["revisao"])
+        self.assertEqual(pcm.get_plan(doc["id"])["blocos"], [])
+
     def test_add_orders_restores_cloud_deferred_order_without_duplication(self):
         doc = self.create()
         requirements = {**doc["requisitos"], "RES:PM1": {**doc["requisitos"]["RES:PM1"], "na_nuvem": True}}
@@ -213,6 +423,28 @@ class PcmPlanningTests(unittest.TestCase):
         self.assertNotIn("PM-ON-END", eligible)
         self.assertNotIn("PM-AFTER-END", eligible)
         self.assertNotIn("PM-NO-CONSTRAINT", eligible)
+
+    def test_overdue_preventive_orders_are_included_outside_period(self):
+        overdue = order("PM-OVERDUE", fnlconstraint="2026-11-26", sneconstraint="2026-12-01",
+                        lead="B114376", schedstart="2026-11-20T08:00:00-03:00")
+        overdue["status"] = "INPRG"
+        due_today = order("PM-DUE-TODAY", fnlconstraint="2026-11-27")
+        no_deadline = order("PM-NO-DEADLINE", fnlconstraint="")
+        closed = order("PM-CLOSED-OVERDUE", fnlconstraint="2026-11-20")
+        closed["status"] = "COMP"
+        wrong_description = order("PM-WRONG-DESCRIPTION", kind="I", fnlconstraint="2026-11-20",
+                                  description="Inspecao preventiva")
+        self.orders.extend([overdue, due_today, no_deadline, closed, wrong_description])
+
+        selected = {item["wonum"] for item in pcm.eligible(
+            ["RES-PCMTEST"], "2026-10-26", "2026-10-27", today=date(2026, 11, 27),
+        )}
+
+        self.assertIn("PM-OVERDUE", selected)
+        self.assertNotIn("PM-DUE-TODAY", selected)
+        self.assertNotIn("PM-NO-DEADLINE", selected)
+        self.assertNotIn("PM-CLOSED-OVERDUE", selected)
+        self.assertNotIn("PM-WRONG-DESCRIPTION", selected)
 
     def test_import_bma_schedule_groups_assignments_and_does_not_duplicate_local_blocks(self):
         scheduled = order("PM-BMA", schedstart="2026-10-26T08:00:00-03:00",
@@ -429,18 +661,28 @@ class PcmPlanningTests(unittest.TestCase):
             self.assertEqual(len(pcm.revisions(doc["id"])), 2)
             self.assertEqual(len(pcm.obter_equipe(["RES-PCMTEST"])["executantes"]), 1)
 
-    def test_team_update_rejects_removing_an_allocated_executor(self):
+    def test_team_update_returns_affected_orders_to_portfolio_when_executor_is_removed(self):
         doc = self.prepared_doc()
         first_person = doc["pessoas"][0]["id"]
-        block = {"id": "block-1", "ot": "RES:E1", "dia": "2026-10-26", "inicio": 0,
-                 "horas": 1, "executantes": [first_person]}
-        doc["blocos"] = [block]
+        doc["blocos"] = [
+            {"id": "block-1", "ot": "RES:PM1", "dia": "2026-10-26", "inicio": 0,
+             "horas": 2, "executantes": [first_person]},
+            {"id": "block-2", "ot": "RES:PM1", "dia": "2026-10-27", "inicio": 0,
+             "horas": 2, "executantes": [first_person]},
+        ]
+        doc["horas_extras"] = [{"ot": "RES:PM1", "executante": first_person, "dia": "2026-10-26", "horas": 1}]
         with database.get_connection() as conn:
             conn.execute("UPDATE pcm_planos SET dados_json=? WHERE id=?", (json.dumps(doc), doc["id"]))
         changed_team = team()
         changed_team["executantes"] = changed_team["executantes"][1:]
-        with self.assertRaisesRegex(ValueError, "não pode remover executantes usados"):
+        with self.assertRaisesRegex(ValueError, "Confirme a devolução à bancada"):
             pcm.update_plan_team(doc["id"], pcm.PlanTeamChange(revisao=doc["revisao"], equipe=changed_team))
+        updated = pcm.update_plan_team(doc["id"], pcm.PlanTeamChange(
+            revisao=doc["revisao"], equipe=changed_team, devolver_ots=["RES:PM1"]))
+        self.assertEqual(updated["blocos"], [])
+        self.assertEqual(updated["horas_extras"], [])
+        self.assertIn("RES:PM1", updated["requisitos"])
+        self.assertEqual(updated["ordens"][0]["wonum"], "PM1")
 
     def test_missing_requirements_are_not_invented(self):
         doc = self.create()
@@ -455,7 +697,7 @@ class PcmPlanningTests(unittest.TestCase):
         saved = pcm.save_plan(doc["id"], change(doc))
         self.assertEqual(saved["blocos"], doc["blocos"])
         self.assertEqual(pcm.get_plan(doc["id"])["posicionamentos"], doc["posicionamentos"])
-        with self.assertRaisesRegex(ValueError, "posicionadas"):
+        with self.assertRaisesRegex(ValueError, "E1 - Pessoa TEST1 - 27/10/2026"):
             pcm.save_plan(doc["id"], change(saved, confirmar=True))
         saved["posicionamentos"] = []
         self.assertEqual(pcm.save_plan(doc["id"], change(saved, confirmar=True))["status"], "confirmado")
@@ -632,6 +874,60 @@ class PcmPlanningTests(unittest.TestCase):
         self.assertEqual(persisted["revisao"], saved["revisao"])
         self.assertEqual(persisted["status"], "confirmado")
 
+    def test_confirmed_plan_can_advance_with_selected_incomplete_order_but_not_confirm(self):
+        doc = self.prepared_doc()
+        confirmed = pcm.save_plan(doc["id"], change(doc, confirmar=True))
+        requirements = copy.deepcopy(confirmed["requisitos"])
+        requirements["RES:E1"] = {**requirements["RES:E1"], "selecionada": True, "na_nuvem": False}
+
+        updated = pcm.save_plan(confirmed["id"], change(confirmed, requisitos=requirements))
+
+        self.assertEqual(updated["status"], "confirmado")
+        self.assertTrue(updated["requisitos"]["RES:E1"]["selecionada"])
+        progress = pcm.workflow_progress(updated["id"])
+        self.assertFalse(progress["completed"][3])
+        self.assertFalse(progress["available"][4])
+        with self.assertRaisesRegex(ValueError, "ainda nao esta totalmente alocada"):
+            pcm.save_plan(updated["id"], change(updated, confirmar=True))
+
+        completed = copy.deepcopy(updated)
+        completed["blocos"].append({
+            "id": "complete-E1", "ot": "RES:E1", "dia": "2026-10-27", "inicio": 0,
+            "horas": 4, "executantes": ["BR:TEST2"],
+        })
+        final = pcm.save_plan(completed["id"], change(completed, confirmar=True))
+        self.assertEqual(final["status"], "confirmado")
+        self.assertTrue(pcm.workflow_progress(final["id"])["completed"][3])
+
+    def test_selection_only_save_does_not_block_on_stale_existing_allocation(self):
+        doc = self.prepared_doc()
+        confirmed = pcm.save_plan(doc["id"], change(doc, confirmar=True))
+        requirements = copy.deepcopy(confirmed["requisitos"])
+        requirements["RES:E1"] = {**requirements["RES:E1"], "selecionada": True, "na_nuvem": False}
+        stale_orders = copy.deepcopy(self.orders)
+        stale_orders[0]["status"] = "CLOSE"
+
+        with patch.object(pcm, "listar_ordens_trabalho", return_value=stale_orders):
+            selected = pcm.save_plan(confirmed["id"], change(confirmed, requisitos=requirements))
+
+            self.assertEqual(selected["status"], "confirmado")
+            self.assertTrue(selected["requisitos"]["RES:E1"]["selecionada"])
+            self.assertFalse(pcm.workflow_progress(selected["id"])["completed"][3])
+
+    def test_confirmed_schedule_can_save_stale_ot_revision_but_confirmation_rechecks(self):
+        doc = self.prepared_doc()
+        confirmed = pcm.save_plan(doc["id"], change(doc, confirmar=True))
+        stale_orders = copy.deepcopy(self.orders)
+        stale_orders[0]["status"] = "CLOSE"
+        operational_change = copy.deepcopy(confirmed)
+        operational_change["requisitos"]["RES:PM1"]["observacao"] = "Revisar OT encerrada"
+
+        with patch.object(pcm, "listar_ordens_trabalho", return_value=stale_orders):
+            saved = pcm.save_plan(confirmed["id"], change(operational_change))
+            self.assertEqual(saved["status"], "confirmado")
+            with self.assertRaisesRegex(ValueError, "encerrada ou saiu dos setores"):
+                pcm.save_plan(saved["id"], change(saved, confirmar=True))
+
     def test_marked_orders_must_be_allocated_and_suggestion_uses_only_selected_subset(self):
         doc = self.prepared_doc()
         doc["blocos"] = []
@@ -761,12 +1057,15 @@ class PcmPlanningTests(unittest.TestCase):
 
     def test_suggestion_honors_constraint_dates_and_priority(self):
         self.orders[0]["dados"]["sneconstraint"] = "2026-10-27"
-        doc = self.create()
+        saved_team = team()
+        saved_team["fim"] = "2026-10-28"
+        with patch.object(pcm, "obter_equipe", return_value=saved_team):
+            doc = self.create()
         doc["requisitos"]["RES:PM1"] = prepared(4, 1)
         result = pcm.suggest(doc, pcm.Suggestion(modo="pm", alteracoes=change(doc)))
         self.assertEqual(result["blocos"][0]["dia"], "2026-10-27")
         doc["blocos"] = [{**result["blocos"][0], "dia": "2026-10-26"}]
-        with self.assertRaisesRegex(ValueError, "restricao"):
+        with self.assertRaisesRegex(ValueError, "antecede a data de inicio"):
             pcm.save_plan(doc["id"], change(doc))
 
     def test_overlapping_confirmed_plans_cannot_double_book_people_or_orders(self):
@@ -810,6 +1109,45 @@ class PcmPlanningTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pcm.spreadsheet(pcm.ExportOrders(setores=["RES-PCMTEST"], inicio="2026-10-26",
                                             fim="2026-10-27", modo="pm", ordens=["RES:OUT"]))
+
+    def test_indicator_excel_includes_planned_orders_and_exact_period_subset(self):
+        self.orders[1]["dados"]["targstartdate"] = "2026-10-27"
+        self.orders.append(order("PLANNED", lead="TEST1", schedstart="2026-10-26T08:00:00-03:00"))
+        payload = pcm.ExportOrders(setores=["RES-PCMTEST"], inicio="2026-10-26", fim="2026-10-27",
+                                   modo="periodo", ordens=["RES:PLANNED", "RES:E1"])
+        sheet = load_workbook(BytesIO(pcm.spreadsheet(payload))).active
+        self.assertEqual(sheet.title, "OTs do periodo")
+        self.assertEqual(sheet.max_row, 3)
+        self.assertEqual([sheet.cell(index, 1).value for index in (2, 3)], ["PLANNED", "E1"])
+        self.assertEqual(sheet.cell(2, 12).number_format, "DD/MM/YYYY")
+        for keys in (["RES:OUT"], ["RES:E1", "RES:E1"]):
+            with self.subTest(keys=keys), self.assertRaises(ValueError):
+                pcm.spreadsheet(payload.model_copy(update={"ordens": keys}))
+        with self.assertRaises(ValueError):
+            pcm.spreadsheet(payload.model_copy(update={"inicio": None}))
+
+    def test_indicator_period_export_matches_constraint_overlap_and_terminal_status(self):
+        self.orders.extend([
+            order("OVERLAP", sneconstraint="2026-10-25", fnlconstraint="2026-10-29", targstartdate=""),
+            order("LATER", sneconstraint="2026-10-28", fnlconstraint="2026-10-29", targstartdate="2026-10-26"),
+            {**order("DONE", targstartdate="2026-10-26"), "status": "COMP"},
+        ])
+        payload = pcm.ExportOrders(setores=["RES-PCMTEST"], inicio="2026-10-26", fim="2026-10-27",
+                                   modo="periodo", ordens=["RES:OVERLAP"])
+        self.assertEqual(load_workbook(BytesIO(pcm.spreadsheet(payload))).active.cell(2, 1).value, "OVERLAP")
+        for key in ("RES:LATER", "RES:DONE"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                pcm.spreadsheet(payload.model_copy(update={"ordens": [key]}))
+
+    def test_indicator_period_export_includes_correctives_outside_the_selected_dates(self):
+        self.orders.extend([
+            order("E-OUTSIDE", "E", targstartdate="2027-01-01"),
+            order("E-NODATE", "E", targstartdate=""),
+        ])
+        payload = pcm.ExportOrders(setores=["RES-PCMTEST"], inicio="2026-10-26", fim="2026-10-27",
+                                   modo="periodo", ordens=["RES:E-OUTSIDE", "RES:E-NODATE"])
+        sheet = load_workbook(BytesIO(pcm.spreadsheet(payload))).active
+        self.assertEqual([sheet.cell(index, 1).value for index in (2, 3)], ["E-OUTSIDE", "E-NODATE"])
 
     def test_http_contract_error_mapping_and_binary_documents(self):
         from api.pcm import create, export, get, pdf, save

@@ -95,8 +95,8 @@ test("updates keep installation identity, protect user data and reject older rel
   assert.match(installer, /^CloseApplications=no$/m);
   assert.match(installer, /^AppMutex=Local\\Michelin\.PlanningScheduling$/m);
   assert.match(installer, /ComparePackedVersion\(InstalledPacked, SetupPacked\) > 0/);
-  const cleanup = installer.split("[InstallDelete]")[1].split("[Files]")[0];
-  assert.doesNotMatch(cleanup, /localappdata|database|uploads|FirefoxProfile|logs|\{app\}\\\*/i);
+  const cleanup = installer.split("[InstallDelete]")[1].split("[UninstallDelete]")[0];
+  assert.doesNotMatch(cleanup, /localappdata|database|uploads|EdgeProfile|logs|\{app\}\\\*/i);
   const directories = [...cleanup.matchAll(/Name: "\{app\}\\([^"]+)"/g)].map((match) => match[1]);
   assert.deepEqual(directories, ["_internal", "frontend", "runtime", "browser", "licenses"]);
 });

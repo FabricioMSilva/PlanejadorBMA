@@ -9,7 +9,7 @@ const compiled = ts.transpileModule(source, {
 }).outputText;
 const moduleValue = { exports: {} };
 new Function("module", "exports", compiled)(moduleValue, moduleValue.exports);
-const { periodoValido, horasExecutante, configuracaoInicial, chaveExecutante, equipeDefinida, reutilizarEquipe, formatPlanningDate, parsePlanningDate, diasUteis, configurarDiasDisponiveis, formatPlannerIdentity, searchPlannerPeople, resolvePlannerIdentity } = moduleValue.exports;
+const { periodoValido, horasExecutante, configuracaoInicial, chaveExecutante, equipeDefinida, reutilizarEquipe, formatPlanningDate, parsePlanningDate, diasUteis, diasRegulares, feriadosNacionaisBrasil, configurarDiasDisponiveis, turnoPlanejadoNoDia, formatPlannerIdentity, searchPlannerPeople, resolvePlannerIdentity, uniquePendingSharePointEmployees } = moduleValue.exports;
 const member = (overrides = {}) => ({
   orgid: "BR", matricula: "TEST", funcao: "210", jornada: "adm",
   inicio_ciclo: null, ajuste_horas: 0, ...overrides,
@@ -44,7 +44,43 @@ test("new drafts start weekdays; saved explicit days restore and new periods res
   assert.deepEqual(reutilizarEquipe(plan, start, end)[0].dias_disponiveis, explicit.dias_disponiveis);
   assert.deepEqual(reutilizarEquipe(plan, "2026-11-09", "2026-11-15")[0].dias_disponiveis,
     ["2026-11-09", "2026-11-10", "2026-11-11", "2026-11-12", "2026-11-13"]);
-  assert.equal(configurarDiasDisponiveis({ ...explicit, dias_disponiveis: null }, start, end).dias_disponiveis.length, 5);
+  assert.equal(configurarDiasDisponiveis({ ...explicit, dias_disponiveis: null }, start, end).dias_disponiveis.length, 4);
+});
+
+test("regular availability follows the selected schedule and excludes national holidays for admin", () => {
+  const start = "2026-11-16", end = "2026-11-20";
+  assert.deepEqual(diasRegulares(start, end, "adm"), [
+    "2026-11-16", "2026-11-17", "2026-11-18", "2026-11-19",
+  ]);
+  assert.ok(feriadosNacionaisBrasil(2026).has("2026-11-20"));
+  assert.ok(feriadosNacionaisBrasil(2026).has("2026-04-03"));
+  const calendar = { ano: 2026, legenda: {}, dias: {
+    "2026-11-16": { "1": { turno: "A", marcacao: null } },
+    "2026-11-17": { "1": { turno: "F", marcacao: null } },
+    "2026-11-18": { "1": { turno: "X", marcacao: "PARADA" } },
+    "2026-11-19": { "1": { turno: "C", marcacao: null } },
+    "2026-11-20": { "1": { turno: "A", marcacao: null } },
+  } };
+  assert.deepEqual(diasRegulares(start, end, "equipe", 1, calendar), [
+    "2026-11-16", "2026-11-19", "2026-11-20",
+  ]);
+});
+
+test("daily planning shift follows the selected administrative, fixed or team schedule", () => {
+  const calendar = { ano: 2026, legenda: {}, dias: {
+    "2026-11-16": { "1": { turno: "A", marcacao: null } },
+    "2026-11-17": { "1": { turno: "F", marcacao: null } },
+    "2026-11-18": { "1": { turno: "C", marcacao: null } },
+    "2026-11-19": { "1": { turno: "X", marcacao: "PARADA" } },
+  } };
+  assert.equal(turnoPlanejadoNoDia(member({ jornada: "adm" }), "2026-11-16", calendar), "ADM");
+  assert.equal(turnoPlanejadoNoDia(member({ jornada: "00-08" }), "2026-11-16", calendar), "A");
+  assert.equal(turnoPlanejadoNoDia(member({ jornada: "08-16" }), "2026-11-16", calendar), "B");
+  assert.equal(turnoPlanejadoNoDia(member({ jornada: "16-00" }), "2026-11-16", calendar), "C");
+  assert.equal(turnoPlanejadoNoDia(member({ jornada: "equipe", equipe: 1 }), "2026-11-16", calendar), "A");
+  assert.equal(turnoPlanejadoNoDia(member({ jornada: "equipe", equipe: 1 }), "2026-11-17", calendar), "F");
+  assert.equal(turnoPlanejadoNoDia(member({ jornada: "equipe", equipe: 1 }), "2026-11-18", calendar), "C");
+  assert.equal(turnoPlanejadoNoDia(member({ jornada: "equipe", equipe: 1 }), "2026-11-19", calendar), "X");
 });
 
 test("current drafts use eight hours for one marked day without adding previous adjustments", () => {
@@ -62,6 +98,16 @@ test("planning date fields always display dd/mm/yyyy and only emit valid ISO dat
     assert.equal(parsePlanningDate(value), "");
   }
   assert.equal(formatPlanningDate("2026-02-30"), "");
+});
+
+test("SharePoint pending roster shows unique unlinked names only", () => {
+  const pending = [
+    { id: 1, nome: "José  da Silva", motivo: "sem matrícula" },
+    { id: 2, nome: "JOSE DA SILVA", motivo: "duplicado no SharePoint" },
+    { id: 3, nome: "Maria Souza", motivo: "sem vínculo" },
+  ];
+  const linked = [{ id: 4, nome: "MÁRIA SOUZA", orgid: "BR", matricula_bma: "E4" }];
+  assert.deepEqual(uniquePendingSharePointEmployees(pending, linked).map((row) => row.id), [1]);
 });
 
 test("planner identity resolves by name or matricula and formats uppercase", () => {

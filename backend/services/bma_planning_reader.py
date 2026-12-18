@@ -1,7 +1,7 @@
 """Envio das OTs PM do cronograma ao BMA pela tela Rastrear Ordem de Trabalho."""
 
 from copy import deepcopy
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 import json
 import logging
 import os
@@ -18,17 +18,24 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 
-from models.database import listar_situacao_envios_bma, registrar_envio_bma
+from models.database import (
+    aplicar_verificacoes_planejamento_bma, listar_ordens_trabalho, listar_situacao_envios_bma, listar_verificacoes_planejamento_bma,
+    registrar_envio_bma, registrar_etapa_pcm, salvar_verificacoes_planejamento_bma,
+    reconcile_ordens_trabalho,
+    upsert_ordens_trabalho,
+)
 from services.BMAService import BMAService, BMAServiceError
-from services.pcm_planning import get_plan, import_bma_schedule, order_key, text
+from services.pcm_planning import get_plan, import_bma_schedule, order_key, text, refresh_plan_orders, RefreshPlanOrders
 from utils.runtime_paths import uploads_dir
 
 # OTs preventivas (PM) tratadas neste fluxo.
 TIPOS_PM = {"I", "S"}
 TIPOS_ENVIO = TIPOS_PM | {"E"}
 # OTs nestes status recebem o planejamento e podem ter o status alterado para PREPARED.
-STATUS_WORKFLOW = {"WFSCH", "WSCH"}
+STATUS_WORKFLOW = {"WFSCH", "WSFCH", "WSCH"}
 MAX_ASSIGNMENTS_PER_ORDER = 5
+HORA_INICIO_PLANEJADO = time(0, 5)
+HORA_FINAL_PLANEJADO = time(23, 45)
 PREPARED_STATUS_OPTION = 'a[id$="_ns_menu_PREPARED_OPTION_a"]'
 
 PASTA_DIAGNOSTICO = uploads_dir() / "bma_leitura"
@@ -63,7 +70,7 @@ CAMPOS_ORDEM = {
     "status": ("Status da OT",),  # validado
     "inicio_planejado": ("Início planejado",),  # validado
     "termino_planejado": ("Final planejado",),  # validado
-    "descricao": ("Descrição",),  # CONFIRMAR
+    "descricao": ("Descrição", "Descricao", "Descrição curta", "Resumo", "Description", "Descrição da OT"),
     "tipo_ordem": ("Tipo de trabalho",),  # CONFIRMAR
     "equipamento": ("Ativo",),  # CONFIRMAR
     "localizacao": ("Local",),  # CONFIRMAR
@@ -79,7 +86,10 @@ COLUNAS_ATRIBUICAO = ("mao de obra", "inicio planejado", "horas")
 COLUNAS_PREPARACAO = ("especialidade", "quantidade", "horas normais")
 SITUACOES_PLANEJADOR = {"pendente_planejador"}
 SITUACOES_PLANEJADAS = {"planejada", "ja_planejada"}
-STATUS_TERMINAIS = {"COMP", "CLOSE", "CAN", "CANCELADA"}
+SITUACOES_ENCERRADAS = {"encerrada"}
+SITUACOES_INTERROMPIDAS = {"interrompida"}
+SITUACOES_NAO_REENVIAR = SITUACOES_PLANEJADAS | SITUACOES_ENCERRADAS
+STATUS_TERMINAIS = {"COMP", "CLOSE", "CAN", "CANCEL", "CANCELADA"}
 # Recarrega o Rastrear Ordem periodicamente para o Maximo não acumular memória em filas longas (até 200 OTs).
 OTS_POR_RECARGA = 25
 SITUACOES_ERRO = {"erro", "nao_encontrada"}
@@ -164,6 +174,21 @@ def resultado_ot(numero_ot: str, **valores) -> dict:
     return resultado
 
 
+def tem_planejamento_com_mao_de_obra(resultado: dict) -> bool:
+    data_planejada = str(resultado.get("data_planejada") or resultado.get("inicio_planejado") or "").strip()
+    ordem_bma = resultado.get("ordem_bma")
+    if not data_planejada and isinstance(ordem_bma, dict):
+        data_planejada = text({"dados": ordem_bma}, "schedstart").strip()
+    dados_adicionais = resultado.get("dados_adicionais")
+    atribuicoes = dados_adicionais.get("atribuicoes", []) if isinstance(dados_adicionais, dict) else []
+    return bool(data_planejada and isinstance(atribuicoes, list) and any(
+        isinstance(atribuicao, dict)
+        and str(atribuicao.get("laborcode", "")).strip()
+        and str(atribuicao.get("inicio", "")).strip()
+        for atribuicao in atribuicoes
+    ))
+
+
 def obter_ots_do_cronograma(plan_id: str) -> list[dict]:
     """OTs PM (tipos I e S) alocadas ou posicionadas no cronograma salvo, em ordem de dia."""
     plano = get_plan(plan_id)
@@ -212,6 +237,59 @@ def obter_ots_do_cronograma(plan_id: str) -> list[dict]:
 class PlanningReadMixin:
     """Fluxo de envio do planejamento incorporado ao BmaPageMonitor."""
 
+    def verificar_planejamento_bma(
+        self, setores: list[str], ordens: list[dict],
+    ):
+        selecionadas = [
+            {"siteid": str(ordem.get("siteid", "")).strip().upper(),
+             "wonum": str(ordem.get("wonum", "")).strip().upper(),
+             "description": str(ordem.get("description", "")).strip()}
+            for ordem in ordens
+        ]
+        if not selecionadas or any(not ordem["siteid"] or not ordem["wonum"] for ordem in selecionadas):
+            raise BMAServiceError("Informe as OTs selecionadas para verificar a programação no BMA.")
+        local_orders = listar_ordens_trabalho(setores)
+        changedates = {
+            (str(order.get("siteid", "")).strip().upper(), str(order.get("wonum", "")).strip().upper()):
+            text(order, "changedate") or str(order.get("sincronizado_em", "")).strip()
+            for order in local_orders
+        }
+        for order in selecionadas:
+            changedate = changedates.get((order["siteid"], order["wonum"]), "")
+            if changedate:
+                order["changedate"] = changedate
+        cached = listar_verificacoes_planejamento_bma(selecionadas)
+        cache_keys = [(order["siteid"], order["wonum"]) for order in selecionadas]
+        if all(key in cached for key in cache_keys):
+            results = [cached[key]["resultado"] for key in cache_keys]
+            aplicar_verificacoes_planejamento_bma(results)
+            planned_wonums = [result["numero_ot"] for result in results if tem_planejamento_com_mao_de_obra(result)]
+            monitor_id, _ = self._nova_sessao_bma({
+                "mode": "planning_check", "inspection_only": True, "plan_id": None,
+                "selected_orders": selecionadas,
+                "selected_sectors": list(dict.fromkeys(str(setor).strip().upper() for setor in setores)),
+                "selected_wonums": [order["wonum"] for order in selecionadas],
+                "queue_total": len(selecionadas), "processadas": len(results), "com_erro": 0,
+                "resultados": results, "planned_wonums": planned_wonums,
+                "status": "completed", "stage": "completed", "progress": 100,
+                "elapsed_seconds": 0, "import_applied": False,
+                "message": "Verificação recuperada do banco local; nenhuma consulta adicional ao BMA foi necessária.",
+            }, reutilizar=True)
+            return {"monitor_id": monitor_id, "total": len(selecionadas)}
+        monitor_id, driver_reutilizavel = self._nova_sessao_bma({
+            "mode": "planning_check", "inspection_only": True, "plan_id": None,
+            "selected_wonums": [ordem["wonum"] for ordem in selecionadas],
+            "selected_orders": selecionadas,
+            "selected_sectors": list(dict.fromkeys(str(setor).strip().upper() for setor in setores)),
+            "queue_total": len(selecionadas), "processadas": 0, "com_erro": 0, "resultados": [],
+            "planned_wonums": [],
+        }, reutilizar=True)
+        Thread(
+            target=self._executar_importacao_planejamento_bma,
+            args=(monitor_id, None, setores, "", "", driver_reutilizavel, selecionadas), daemon=True,
+        ).start()
+        return {"monitor_id": monitor_id, "total": len(selecionadas)}
+
     def importar_planejamento_bma(self, plan_id: str):
         plan = get_plan(plan_id)
         if plan["status"] != "rascunho":
@@ -221,7 +299,7 @@ class PlanningReadMixin:
             "selected_wonums": [], "queue_total": 0,
             "processadas": 0, "com_erro": 0, "importadas": [], "avisos_importacao": [],
             "import_applied": False, "resultados": [],
-        }, reutilizar=False)
+        }, reutilizar=True)
         Thread(
             target=self._executar_importacao_planejamento_bma,
             args=(monitor_id, plan_id, plan["setores"], plan["inicio"], plan["fim"], driver_reutilizavel), daemon=True,
@@ -229,7 +307,8 @@ class PlanningReadMixin:
         return {"monitor_id": monitor_id, "total": 0}
 
     def _executar_importacao_planejamento_bma(
-        self, monitor_id: str, plan_id: str, setores: list[str], inicio: str, fim: str, driver_existente=None,
+        self, monitor_id: str, plan_id: str | None, setores: list[str], inicio: str, fim: str,
+        driver_existente=None, ordens_selecionadas: list[dict] | None = None,
     ):
         driver = None
         hidden = os.getenv("BMA_ENVIO_VISIVEL", "1") != "1"
@@ -240,22 +319,46 @@ class PlanningReadMixin:
             driver, reused = self.iniciar_firefox_bma(monitor_id, driver_existente, headless=hidden)
             self.acessar_rastreamento_ordem(monitor_id, driver, reused)
             service = BMAService()
-            ots = service.coletar_ots_programadas(
-                setores, inicio, fim,
-                lambda stage, message, page, count: self._update(
-                    monitor_id, stage=stage, page_atual=page, message=message,
-                    progress=max(5, min(10, 5 + (page or 0))),
-                ),
-                driver=driver,
-            )
+            if plan_id:
+                records, _ = service._collect_planning(
+                    setores,
+                    lambda stage, message, page, count: self._update(monitor_id, stage=stage, message=message),
+                    include_labor=False, driver=driver, existing_orders=listar_ordens_trabalho(setores),
+                )
+                self._verificar_interrupcao(monitor_id)
+                upsert_ordens_trabalho(records, setores)
+                reconcile_ordens_trabalho(records, setores)
+                current_plan = get_plan(plan_id)
+                refreshed = refresh_plan_orders(plan_id, RefreshPlanOrders(revisao=current_plan["revisao"]))
+                self._update(monitor_id, plan_revision=refreshed["plano"]["revisao"])
+            if ordens_selecionadas is not None:
+                ots = ordens_selecionadas
+                selected_wonums = [ordem["wonum"] for ordem in ordens_selecionadas]
+                queue_total = len(ordens_selecionadas)
+            else:
+                ots = service.coletar_ots_programadas(
+                    setores, inicio, fim,
+                    lambda stage, message, page, count: self._update(
+                        monitor_id, stage=stage, page_atual=page, message=message,
+                        progress=max(5, min(10, 5 + (page or 0))),
+                    ),
+                    driver=driver,
+                )
+                selected_wonums = [order["wonum"] for order in ots]
+                queue_total = len(ots)
             self._update(
-                monitor_id, queue_total=len(ots), selected_wonums=[order["wonum"] for order in ots],
-                progress=10, message=f"{len(ots)} OT(s) programada(s) encontradas no BMA para o período.",
+                monitor_id, queue_total=queue_total, selected_wonums=selected_wonums,
+                progress=10, message=(
+                    f"Verificando {len(ots)} OT(s) selecionada(s) no BMA."
+                    if ordens_selecionadas is not None else
+                    f"{len(ots)} OT(s) programada(s) encontradas no BMA para o período."
+                ),
             )
             if not ots:
                 self._update(
                     monitor_id, status="completed", stage="completed", progress=100,
                     elapsed_seconds=round(monotonic() - started_at),
+                    processadas=queue_total,
                     message="Nenhuma OT programada foi encontrada no BMA com os filtros selecionados.",
                 )
                 return
@@ -276,7 +379,8 @@ class PlanningReadMixin:
                             self.pesquisar_ot(monitor_id, driver, number)
                             result = self.extrair_dados_planejamento_ot(monitor_id, driver, number)
                             result["siteid"] = order["siteid"]
-                            result["ordem_bma"] = order
+                            if ordens_selecionadas is None:
+                                result["ordem_bma"] = order
                             result["status"] = result.get("status") or text(order, "status")
                             result["inicio_planejado"] = result.get("inicio_planejado") or text(order, "schedstart")
                             result["termino_planejado"] = result.get("termino_planejado") or text(order, "schedfinish")
@@ -299,17 +403,33 @@ class PlanningReadMixin:
                     if index < len(ots):
                         self._recuperar_tela(monitor_id, driver, number)
                 results.append(result)
+                if ordens_selecionadas is not None and result.get("situacao_consulta") == "sucesso":
+                    aplicar_verificacoes_planejamento_bma([result])
+                    salvar_verificacoes_planejamento_bma([order], [result])
                 errors = sum(item["situacao_consulta"] == "erro" for item in results)
                 self._update(
                     monitor_id, processadas=len(results), com_erro=errors, resultados=deepcopy(results),
+                    planned_wonums=[item["numero_ot"] for item in results if tem_planejamento_com_mao_de_obra(item)],
                     progress=10 + round(80 * len(results) / len(ots)),
                     message=f"OT {number}: {result.get('erro') or 'programação lida.'}",
                 )
+            if ordens_selecionadas is not None:
+                salvar_verificacoes_planejamento_bma(ordens_selecionadas, results)
+                aplicar_verificacoes_planejamento_bma(results)
+                planned_wonums = [item["numero_ot"] for item in results if tem_planejamento_com_mao_de_obra(item)]
+                message = (
+                    f"Verificação concluída: {len(planned_wonums)} de {len(ordens_selecionadas)} OT(s) "
+                    "com data planejada e mão de obra atribuída no BMA."
+                )
+            else:
+                message = (f"Leitura concluída: {len(results)} OT(s) coletada(s). Revise os dados e clique em "
+                           "Colocar no cronograma para aplicar as atribuições localmente. Nenhuma alteração foi enviada ao BMA.")
             self._update(
                 monitor_id, status="completed", stage="completed", progress=100,
                 elapsed_seconds=round(monotonic() - started_at),
-                message=(f"Leitura concluída: {len(results)} OT(s) coletada(s). Revise os dados e clique em "
-                         "Colocar no cronograma para aplicar as atribuições localmente. Nenhuma alteração foi enviada ao BMA."),
+                processadas=queue_total if ordens_selecionadas is not None else len(results),
+                planned_wonums=[item["numero_ot"] for item in results if tem_planejamento_com_mao_de_obra(item)],
+                message=message,
             )
         except LeituraInterrompida:
             close_browser = True
@@ -335,15 +455,26 @@ class PlanningReadMixin:
             if not session:
                 raise BMAServiceError("A coleta do BMA não foi encontrada. Faça uma nova leitura.")
             state = session["state"]
-            if state.get("mode") != "planning_import" or state.get("plan_id") != plan_id:
+            mode = state.get("mode")
+            if mode not in {"planning_import", "planning_check"} or state.get("plan_id") not in (None, plan_id):
                 raise BMAServiceError("A coleta não pertence a este planejamento.")
             if state.get("status") != "completed":
                 raise BMAServiceError("Aguarde a coleta das OTs terminar antes de colocá-las no cronograma.")
             if state.get("import_applied"):
                 return deepcopy(state)
 
-            imported = import_bma_schedule(plan_id, deepcopy(state.get("resultados", [])))
+            results = deepcopy(state.get("resultados", []))
+            if mode == "planning_check":
+                selected_orders = {
+                    (item["siteid"], item["wonum"]) for item in state.get("selected_orders", [])
+                }
+                results = [result for result in results if (
+                    str(result.get("siteid", "")).strip().upper(),
+                    str(result.get("numero_ot", "")).strip().upper(),
+                ) in selected_orders and tem_planejamento_com_mao_de_obra(result)]
+            imported = import_bma_schedule(plan_id, results)
             state.update(
+                plan_id=plan_id,
                 importadas=imported["importadas"], avisos_importacao=imported["avisos"],
                 plan_revision=imported["plano"]["revisao"], import_applied=True,
                 message=(f"Cronograma atualizado: {len(imported['importadas'])} OT(s) colocada(s) localmente; "
@@ -358,15 +489,17 @@ class PlanningReadMixin:
                 "Nenhuma OT PM (tipos I e S) ou corretiva (tipo E) no cronograma salvo. Planeje e salve antes de enviar."
             )
         ja_planejadas = {item["numero_ot"] for item in listar_situacao_envios_bma(plan_id)
-                         if item["situacao"] in SITUACOES_PLANEJADAS}
+                         if item["situacao"] in SITUACOES_NAO_REENVIAR}
         ots = [ot for ot in ots if ot["numero_ot"] not in ja_planejadas]
         if not ots:
-            raise BMAServiceError("Todas as OTs do cronograma já estão planejadas no BMA.")
+            raise BMAServiceError("Todas as OTs do cronograma já estão planejadas ou encerradas no BMA.")
         monitor_id, driver_reutilizavel = self._nova_sessao_bma({
             "mode": "planning_send", "inspection_only": False, "plan_id": plan_id,
+            "plan_revision": get_plan(plan_id)["revisao"],
             "selected_wonums": [ot["numero_ot"] for ot in ots], "queue_total": len(ots),
-            "processadas": 0, "planejadas": 0, "pendentes": 0, "com_erro": 0, "resultados": [],
-        }, reutilizar=False)
+            "processadas": 0, "planejadas": 0, "pendentes": 0, "com_erro": 0,
+            "encerradas": 0, "interrompidas": 0, "resultados": [],
+        }, reutilizar=True)
         Thread(
             target=self._executar_leitura_planejamento,
             args=(monitor_id, ots, driver_reutilizavel), daemon=True,
@@ -428,8 +561,15 @@ class PlanningReadMixin:
                         drivers_to_close.append(session["driver"])
                     session["state"].update(status="stopping", message="Substituindo a sessão BMA.")
                 elif reutilizar and session.get("driver") and driver_reutilizavel is None:
-                    driver_reutilizavel = session["driver"]
-                    session["driver"] = None
+                    candidate = session["driver"]
+                    try:
+                        candidate.current_url
+                        candidate.window_handles
+                        driver_reutilizavel = candidate
+                        session["driver"] = None
+                    except WebDriverException:
+                        self._close_browser(candidate)
+                        session["driver"] = None
             monitor_id = uuid4().hex
             self._sessions[monitor_id] = {
                 "state": {
@@ -462,7 +602,7 @@ class PlanningReadMixin:
                     self._switch_to_manage_frame(driver)
                     dados = driver.execute_script(JS_OBSERVAR) or {}
                 except SessaoBmaExpirada:
-                    self._update(monitor_id, message="Observando: aguardando login/MFA no Firefox.")
+                    self._update(monitor_id, message="Observando: aguardando login/MFA no Microsoft Edge.")
                     sleep(2)
                     continue
                 except (LeituraInterrompida, NavegadorIndisponivel):
@@ -513,6 +653,9 @@ class PlanningReadMixin:
             planejadas = sum(1 for item in resultados if item["situacao_consulta"] in SITUACOES_PLANEJADAS)
             pendentes = sum(1 for item in resultados if item["situacao_consulta"] in SITUACOES_PLANEJADOR)
             erros = sum(1 for item in resultados if item["situacao_consulta"] in SITUACOES_ERRO)
+            state = self.get(monitor_id) or {}
+            if resultados and not pendentes and not erros and state.get("plan_revision"):
+                registrar_etapa_pcm(state["plan_id"], state["plan_revision"], 5)
             self._update(
                 monitor_id, status="completed", stage="completed", progress=100,
                 elapsed_seconds=round(monotonic() - started_at),
@@ -699,7 +842,120 @@ class PlanningReadMixin:
                 return False
             return self._ler_grade(d, colunas) or False
 
-        return self._aguardar(driver, grade, 30, f"A grade da aba {aba} não carregou.")
+        return self._aguardar(driver, grade, 12, f"A grade da aba {aba} não carregou.")
+
+    @staticmethod
+    def _matricula_corresponde(valor: str, matricula: str) -> bool:
+        atual = str(valor or "").strip().upper()
+        esperada = str(matricula or "").strip().upper()
+        return atual == esperada or (
+            atual.startswith(esperada) and len(atual) > len(esperada)
+            and not atual[len(esperada)].isalnum()
+        )
+
+    @staticmethod
+    def _inicio_planejado_atribuicao(dia: date, inicio_minimo: datetime | None = None) -> datetime:
+        inicio = datetime.combine(dia, HORA_INICIO_PLANEJADO)
+        if inicio_minimo and inicio_minimo.date() == dia:
+            return max(inicio, inicio_minimo)
+        return inicio
+
+    def _divergencias_datas(self, numero_ot: str, campos: dict, inicio_esperado, final_esperado) -> list[str]:
+        inicio_atual = self._valor_campo(campos, CAMPOS_ORDEM["inicio_planejado"])
+        inicio_lido = self._parse_maximo_datetime(inicio_atual)
+        divergencias = []
+        if inicio_lido != inicio_esperado:
+            divergencias.append(
+                f"OT {numero_ot}; campo Início planejado; esperado {inicio_esperado:%d/%m/%Y %H:%M}; "
+                f"encontrado '{inicio_atual or '—'}'; falha: valor não confere com o cronograma."
+            )
+
+        final_atual = self._valor_campo(campos, CAMPOS_ORDEM["termino_planejado"])
+        final_lido = self._parse_maximo_datetime(final_atual)
+        if final_lido != final_esperado:
+            divergencias.append(
+                f"OT {numero_ot}; campo Final planejado; esperado {final_esperado:%d/%m/%Y %H:%M}; "
+                f"encontrado '{final_atual or '—'}'; falha: valor não confere com o fim do cronograma."
+            )
+        return divergencias
+
+    def _divergencias_atribuicoes(
+        self, linhas: list[dict], atribuicoes: list[dict], numero_ot: str,
+        inicio_minimo: datetime | None = None,
+    ) -> list[str]:
+        usadas = set()
+        divergencias = []
+        for atribuicao in atribuicoes:
+            matricula = atribuicao["laborcode"]
+            dia_esperado = date.fromisoformat(atribuicao["dia"])
+            inicio_esperado = self._inicio_planejado_atribuicao(dia_esperado, inicio_minimo)
+            candidatas = [
+                indice for indice, linha in enumerate(linhas)
+                if indice not in usadas and self._matricula_corresponde(
+                    linha.get("mao de obra") or linha.get("laborcode"), matricula,
+                )
+            ]
+            indice = next((i for i in candidatas
+                           if (data := self._parse_maximo_datetime(
+                               linhas[i].get("inicio planejado") or linhas[i].get("inicio"),
+                           ))
+                           and data.date() == dia_esperado and data >= inicio_esperado), None)
+            if indice is None and candidatas:
+                indice = candidatas[0]
+            if indice is None:
+                divergencias.append(
+                    f"OT {numero_ot}; campo Mão de obra; esperado matrícula {matricula} em {dia_esperado:%d/%m/%Y}; "
+                    "encontrado '—'; falha: matrícula não localizada após salvar."
+                )
+                continue
+            usadas.add(indice)
+            data_atual_texto = linhas[indice].get("inicio planejado") or linhas[indice].get("inicio")
+            data_atual = self._parse_maximo_datetime(data_atual_texto)
+            if not data_atual or data_atual.date() != dia_esperado or data_atual < inicio_esperado:
+                divergencias.append(
+                    f"OT {numero_ot}; campo Início planejado da atribuição {matricula}; "
+                    f"esperado em {dia_esperado:%d/%m/%Y} a partir de {inicio_esperado:%H:%M}; "
+                    f"encontrado '{data_atual_texto or '—'}'; "
+                    "falha: data da atribuição não confere após salvar."
+                )
+
+        for indice, linha in enumerate(linhas):
+            matricula = str(linha.get("mao de obra") or linha.get("laborcode") or "").strip()
+            if matricula and indice not in usadas:
+                divergencias.append(
+                    f"OT {numero_ot}; campo Mão de obra; esperado somente "
+                    f"{', '.join(a['laborcode'] for a in atribuicoes) or 'nenhuma matrícula'}; "
+                    f"encontrado matrícula excedente '{matricula}'; falha: equipe diverge do cronograma."
+                )
+        return divergencias
+
+    def _salvar_data_planejada(self, monitor_id: str, driver, numero_ot: str, campo: str,
+                               valor, inicio_esperado, final_esperado) -> None:
+        rotulos = CAMPOS_ORDEM["inicio_planejado"] if campo == "Início planejado" else CAMPOS_ORDEM["termino_planejado"]
+        esperado = valor.strftime("%d/%m/%Y %H:%M")
+        encontrado = "—"
+        try:
+            self._fill_general_dates(monitor_id, driver, {
+                "wonum": numero_ot, "planned_field": campo, "planned_value": valor.isoformat(),
+            })
+            self._aguardar_salvamento(monitor_id, driver, f"campo {campo} da OT {numero_ot}")
+            campos = self._ler_aba_ordem(monitor_id, driver, numero_ot)
+            encontrado = self._valor_campo(campos, rotulos) or "—"
+            atual = self._parse_maximo_datetime(encontrado)
+        except (LeituraInterrompida, SessaoBmaExpirada, NavegadorIndisponivel):
+            raise
+        except (BMAServiceError, WebDriverException) as exc:
+            raise FalhaGravacao(
+                f"OT {numero_ot}; campo {campo}; esperado '{esperado}'; encontrado '{encontrado}'; "
+                f"falha: {exc}"
+            ) from exc
+
+        confirmado = atual == valor
+        if not confirmado:
+            raise FalhaGravacao(
+                f"OT {numero_ot}; campo {campo}; esperado '{esperado}'; encontrado '{encontrado}'; "
+                "falha: o valor não foi confirmado após salvar."
+            )
 
     def planejar_ot(self, monitor_id: str, driver, ot: dict) -> dict:
         numero = ot["numero_ot"]
@@ -713,19 +969,61 @@ class PlanningReadMixin:
         driver._bma_messages = []
         self._update(monitor_id, stage="checking", message=f"OT {numero}: verificando Início e Final planejado...")
         campos = self._ler_aba_ordem(monitor_id, driver, numero)
+        status = self._valor_campo(campos, CAMPOS_ORDEM["status"]).strip().upper()
+        inicio = self._valor_campo(campos, CAMPOS_ORDEM["inicio_planejado"])
+        termino = self._valor_campo(campos, CAMPOS_ORDEM["termino_planejado"])
+        if not status:
+            return pendente(
+                f"OT {numero}; campo Status da OT; esperado um status legível; encontrado '—'; "
+                "falha: não foi possível confirmar o estado atual; nenhum campo foi alterado.",
+            )
+        if status in STATUS_TERMINAIS:
+            return resultado_ot(
+                numero, situacao_consulta="encerrada", status=status,
+                inicio_planejado=inicio, termino_planejado=termino,
+                erro="SEM NECESSIDADE DE PLANEJAMENTO",
+            )
         rotulos = {self._normalize_text(rotulo) for rotulo in campos}
         ausentes = [r[0] for r in (CAMPOS_ORDEM["inicio_planejado"], CAMPOS_ORDEM["termino_planejado"])
                     if self._normalize_text(r[0]) not in rotulos]
         if ausentes:
             raise BMAServiceError(f"Campo(s) {', '.join(ausentes)} não encontrado(s) na aba Ordem de Trabalho.")
-        inicio = self._valor_campo(campos, CAMPOS_ORDEM["inicio_planejado"])
-        termino = self._valor_campo(campos, CAMPOS_ORDEM["termino_planejado"])
-        status = self._valor_campo(campos, CAMPOS_ORDEM["status"]).strip().upper()
-        if status in STATUS_TERMINAIS:
-            return pendente(f"OT com status {status}; não será alterada. Revise o estado no BMA.", status=status)
         rotear = status in STATUS_WORKFLOW
+        if status not in {"PREPARED", "INPRG", *STATUS_WORKFLOW}:
+            return pendente(
+                f"OT {numero}; campo Status da OT; esperado PREPARED, WFSCH/WSFCH ou WSCH; "
+                f"encontrado '{status}'; falha: estado fora do fluxo autorizado; nenhum campo foi alterado.",
+                status=status,
+            )
         if ot.get("tipo") == "E" and status not in {"PREPARED", "INPRG", *STATUS_WORKFLOW}:
             return pendente(f"Corretiva com status {status or 'não identificado'}; só PREPARED, WFSCH ou WSCH. OT não alterada.")
+        inicio_plano = datetime.combine(date.fromisoformat(plano["inicio"]), HORA_INICIO_PLANEJADO)
+        fim_plano = datetime.combine(date.fromisoformat(plano["fim"]), HORA_FINAL_PLANEJADO)
+        inicio_ajustado_por_restricao = False
+        inicio_restrito = self._parse_maximo_datetime(
+            self._valor_campo(campos, CAMPOS_ORDEM["inicio_desejado"]),
+        )
+        if inicio_restrito and inicio_plano < inicio_restrito:
+            if inicio_restrito.date() != inicio_plano.date():
+                return pendente(
+                    f"OT {numero}; campo Início planejado; esperado {inicio_plano:%d/%m/%Y %H:%M}; "
+                    f"encontrado '{inicio or '—'}'; falha: a restrição Não iniciar antes de "
+                    f"{inicio_restrito:%d/%m/%Y %H:%M} está em outro dia e exige revisão das atribuições; "
+                    "nenhum campo foi alterado.",
+                    status=status,
+                )
+            inicio_plano = inicio_restrito
+            inicio_ajustado_por_restricao = True
+            data_fim_minima = inicio_plano.date() + timedelta(days=1)
+            data_fim_plano = max(date.fromisoformat(plano["fim"]), data_fim_minima)
+            fim_plano = datetime.combine(data_fim_plano, HORA_FINAL_PLANEJADO)
+            if inicio_plano >= fim_plano:
+                return pendente(
+                    f"OT {numero}; campo Início planejado; restrição Não iniciar antes de "
+                    f"{inicio_plano:%d/%m/%Y %H:%M}; falha: não há período disponível até o Final planejado "
+                    f"{fim_plano:%d/%m/%Y %H:%M}; nenhum campo foi alterado.",
+                    status=status,
+                )
         grade = None
         if status == "INPRG":
             grade = self._ler_grade_aba(monitor_id, driver, "Atribuições", COLUNAS_ATRIBUICAO)
@@ -770,6 +1068,8 @@ class PlanningReadMixin:
         if len(grade["linhas"]) < len(atribuicoes):
             try:
                 grade = self._garantir_linhas_atribuicao(monitor_id, driver, numero, len(atribuicoes))
+            except (LeituraInterrompida, NavegadorIndisponivel):
+                raise
             except BMAServiceError as exc:
                 return pendente(
                     f"Não foi possível preparar linhas suficientes em Atribuições: {exc}",
@@ -782,47 +1082,88 @@ class PlanningReadMixin:
                 requisitos_mao_de_obra=requisitos_mao_de_obra,
             )
         # O planejamento é a referência: o que já confere fica, o que diverge é corrigido.
-        inicio_plano = datetime.fromisoformat(f"{plano['inicio']}T00:01:00")
-        fim_plano = datetime.fromisoformat(f"{plano['fim']}T23:59:00")
         inicio_atual = self._parse_maximo_datetime(inicio)
         fim_atual = self._parse_maximo_datetime(termino)
-        # O Maximo recalcula o Final planejado pela duração; basta ficar dentro do período planejado.
-        datas_ok = inicio_atual == inicio_plano and fim_atual == fim_plano
+        final_atual_ok = fim_atual == fim_plano
+        datas_ok = inicio_atual == inicio_plano and final_atual_ok
         existentes = [linha.get("mao de obra", "").strip().upper() for linha in grade["linhas"]]
-        usadas, linhas_alvo, faltando = set(), [], []
+        usadas, linhas_alvo = set(), []
         for atribuicao in atribuicoes:
-            indice = next((i for i, codigo in enumerate(existentes)
-                           if i not in usadas and codigo.startswith(atribuicao["laborcode"])), None)
+            dia_esperado = date.fromisoformat(atribuicao["dia"])
+            inicio_atribuicao_esperado = self._inicio_planejado_atribuicao(dia_esperado, inicio_plano)
+            correspondentes = [i for i, codigo in enumerate(existentes)
+                               if i not in usadas and self._matricula_corresponde(codigo, atribuicao["laborcode"])]
+            indice = next((i for i in correspondentes
+                           if (data := self._parse_maximo_datetime(grade["linhas"][i].get("inicio planejado")))
+                           and data.date() == dia_esperado and data >= inicio_atribuicao_esperado), None)
+            if indice is None and correspondentes:
+                indice = correspondentes[0]
             if indice is None:
-                faltando.append(atribuicao)
-                continue
+                indice = next((i for i, codigo in enumerate(existentes) if i not in usadas and not codigo), None)
+            if indice is None:
+                indice = next((i for i in range(len(existentes)) if i not in usadas), None)
+            if indice is None:
+                return pendente(
+                    f"OT {numero}; campo Mão de obra; esperado matrícula {atribuicao['laborcode']}; "
+                    "encontrado sem linha disponível; falha: não foi possível preparar a equipe.",
+                    status=status, requisitos_mao_de_obra=requisitos_mao_de_obra,
+                )
             usadas.add(indice)
             data = self._parse_maximo_datetime(grade["linhas"][indice].get("inicio planejado"))
-            if not data or data.date() != date.fromisoformat(atribuicao["dia"]):
-                linhas_alvo.append((indice, atribuicao, False))
-        livres = [i for i in range(len(existentes)) if i not in usadas]
-        linhas_alvo += [(i, atribuicao, True) for i, atribuicao in zip(livres, faltando)]
+            matricula_correta = self._matricula_corresponde(existentes[indice], atribuicao["laborcode"])
+            if (not matricula_correta or not data or data.date() != dia_esperado
+                    or data < inicio_atribuicao_esperado):
+                linhas_alvo.append((indice, atribuicao, not matricula_correta))
+        linhas_para_limpar = [i for i, codigo in enumerate(existentes) if i not in usadas and codigo]
         observacoes = [f"matrícula {existentes[i]} substituída por {a['laborcode']}"
                        for i, a, troca in linhas_alvo if troca and existentes[i]]
-        if (status in {"PREPARED", *STATUS_WORKFLOW} and inicio_atual and fim_atual
-                and not faltando):
+        observacoes.extend(f"matrícula excedente {existentes[i]} removida" for i in linhas_para_limpar)
+        if status == "PREPARED" and datas_ok and not linhas_alvo and not linhas_para_limpar:
+            campos_finais = self._ler_aba_ordem(monitor_id, driver, numero)
+            linhas_finais = self._ler_grade_aba(
+                monitor_id, driver, "Atribuições", COLUNAS_ATRIBUICAO,
+            )["linhas"]
+            divergencias = self._divergencias_datas(
+                numero, campos_finais, inicio_plano, fim_plano,
+            )
+            divergencias.extend(self._divergencias_atribuicoes(
+                linhas_finais, atribuicoes, numero, inicio_minimo=inicio_plano,
+            ))
+            status_final = self._valor_campo(campos_finais, CAMPOS_ORDEM["status"]).strip().upper()
+            if status_final != "PREPARED":
+                divergencias.append(
+                    f"OT {numero}; campo Status da OT; esperado PREPARED; "
+                    f"encontrado '{status_final or '—'}'; falha: status mudou durante a conferência."
+                )
+            if divergencias:
+                return pendente("; ".join(divergencias), status=status_final or status)
             return resultado_ot(
-                numero, situacao_consulta="ja_planejada", status=status, inicio_planejado=inicio,
-                termino_planejado=termino, executor=", ".join(c for c in existentes if c),
-                erro="Datas e matrículas do cronograma já preenchidas. OT não alterada.",
+                numero, situacao_consulta="ja_planejada", status=status_final,
+                inicio_planejado=self._valor_campo(campos_finais, CAMPOS_ORDEM["inicio_planejado"]),
+                termino_planejado=self._valor_campo(campos_finais, CAMPOS_ORDEM["termino_planejado"]),
+                executor=", ".join(c for c in existentes if c),
+                erro="Dados do cronograma relidos e confirmados. OT não alterada.",
             )
 
         try:
+            final_ok = fim_atual == fim_plano
+            start_divergente = inicio_atual != inicio_plano
+            if not final_ok or (start_divergente and not inicio_ajustado_por_restricao):
+                self._update(monitor_id, stage="saving_finish",
+                             message=f"OT {numero}: ajustando Final planejado antes do Início...")
+                self._salvar_data_planejada(
+                    monitor_id, driver, numero, "Final planejado", fim_plano, inicio_plano, fim_plano,
+                )
+            if inicio_atual != inicio_plano:
+                self._update(monitor_id, stage="saving_start",
+                             message=f"OT {numero}: ajustando Início planejado após confirmar o Final...")
+                self._salvar_data_planejada(
+                    monitor_id, driver, numero, "Início planejado", inicio_plano, inicio_plano, fim_plano,
+                )
             if not datas_ok:
-                self._update(monitor_id, stage="saving_dates",
-                             message=f"OT {numero}: ajustando Início e Final planejado ao planejamento...")
-                self._fill_general_dates(monitor_id, driver, {
-                    "wonum": numero, "planned_start": inicio_plano.isoformat(), "planned_finish": fim_plano.isoformat(),
-                })
-                self._aguardar_salvamento(monitor_id, driver, f"datas da OT {numero}")
                 if inicio or termino:
                     observacoes.append(f"datas {inicio or '—'} a {termino or '—'} ajustadas ao planejamento")
-            if linhas_alvo:
+            if linhas_alvo or linhas_para_limpar:
                 self._update(monitor_id, stage="saving_assignments",
                              message=f"OT {numero}: ajustando matrícula(s) {matriculas} em Atribuições...")
                 self._ler_grade_aba(monitor_id, driver, "Atribuições", COLUNAS_ATRIBUICAO)
@@ -832,20 +1173,74 @@ class PlanningReadMixin:
                         message=f"OT {numero}: executante {posicao}/{len(linhas_alvo)} "
                         f"({atribuicao['laborcode']}) na linha {indice + 1} de Atribuições...",
                     )
-                    self._preencher_atribuicao(monitor_id, driver, indice, atribuicao, matricula=preencher_matricula)
+                    try:
+                        self._preencher_atribuicao(
+                            monitor_id, driver, indice, atribuicao, matricula=preencher_matricula,
+                            inicio_minimo=inicio_plano,
+                        )
+                    except (LeituraInterrompida, SessaoBmaExpirada, NavegadorIndisponivel):
+                        raise
+                    except (BMAServiceError, WebDriverException) as exc:
+                        campo = "Mão de obra" if preencher_matricula else "Início planejado da atribuição"
+                        valor_esperado = atribuicao["laborcode"] if preencher_matricula else atribuicao["dia"]
+                        valor_encontrado = grade["linhas"][indice].get(
+                            "mao de obra" if preencher_matricula else "inicio planejado",
+                        ) or "—"
+                        raise FalhaGravacao(
+                            f"OT {numero}; campo {campo}; esperado '{valor_esperado}'; "
+                            f"encontrado '{valor_encontrado}'; falha: {exc}"
+                        ) from exc
+                for indice in linhas_para_limpar:
+                    try:
+                        self._limpar_atribuicao(monitor_id, driver, indice)
+                    except (LeituraInterrompida, SessaoBmaExpirada, NavegadorIndisponivel):
+                        raise
+                    except (BMAServiceError, WebDriverException) as exc:
+                        valor_encontrado = grade["linhas"][indice].get("mao de obra") or "—"
+                        raise FalhaGravacao(
+                            f"OT {numero}; campo Mão de obra; esperado sem matrícula excedente; "
+                            f"encontrado '{valor_encontrado}'; falha ao limpar atribuição: {exc}"
+                        ) from exc
                 self._salvar_e_aguardar(monitor_id, driver, f"atribuições da OT {numero}")
             self._update(monitor_id, stage="verifying",
-                         message=f"OT {numero}: conferindo datas planejadas em Atribuições...")
-            self._conferir_atribuicoes(monitor_id, driver, numero, atribuicoes)
+                         message=f"OT {numero}: conferindo datas e mão de obra antes do status...")
+            campos_antes_status = self._ler_aba_ordem(monitor_id, driver, numero)
+            final_apos_atribuicoes = self._parse_maximo_datetime(
+                self._valor_campo(campos_antes_status, CAMPOS_ORDEM["termino_planejado"]),
+            )
+            if final_apos_atribuicoes != fim_plano:
+                self._update(monitor_id, stage="saving_finish",
+                             message=f"OT {numero}: restaurando Final planejado após salvar atribuições...")
+                self._salvar_data_planejada(
+                    monitor_id, driver, numero, "Final planejado", fim_plano, inicio_plano, fim_plano,
+                )
+                campos_antes_status = self._ler_aba_ordem(monitor_id, driver, numero)
+            divergencias = self._divergencias_datas(
+                numero, campos_antes_status, inicio_plano, fim_plano,
+            )
+            if divergencias:
+                raise FalhaGravacao("; ".join(divergencias))
+            self._conferir_atribuicoes(monitor_id, driver, numero, atribuicoes, inicio_minimo=inicio_plano)
             aviso_workflow = None
             if rotear:
-                self._update(monitor_id, stage="workflow",
-                             message=f"OT {numero}: Alterar Status para Prepared...")
-                try:
-                    self._alterar_status_prepared(monitor_id, driver, numero)
-                except WorkflowIndisponivel as exc:
-                    aviso_workflow = str(exc)
+                status_antes_workflow = self._valor_campo(
+                    self._ler_aba_ordem(monitor_id, driver, numero), CAMPOS_ORDEM["status"],
+                ).strip().upper()
+                if status_antes_workflow not in STATUS_WORKFLOW:
+                    aviso_workflow = (
+                        f"OT {numero}; campo Status da OT; esperado {status}; encontrado "
+                        f"'{status_antes_workflow or '—'}'; falha: status mudou antes da transição."
+                    )
+                else:
+                    self._update(monitor_id, stage="workflow",
+                                 message=f"OT {numero}: Alterar Status para Prepared após validar dados...")
+                    try:
+                        self._alterar_status_prepared(monitor_id, driver, numero)
+                    except WorkflowIndisponivel as exc:
+                        aviso_workflow = str(exc)
             final = self.extrair_dados_planejamento_ot(monitor_id, driver, numero)
+        except FalhaGravacao:
+            raise
         except (LeituraInterrompida, NavegadorIndisponivel):
             raise
         except (BMAServiceError, WebDriverException) as exc:
@@ -858,13 +1253,30 @@ class PlanningReadMixin:
             final.update(situacao_consulta="pendente_planejador", erro=aviso_workflow)
             return final
         status_final = str(final.get("status") or "").strip().upper()
-        if status_final not in {"PREPARED", "INPRG"}:
+        if status_final != "PREPARED":
             final.update(
                 situacao_consulta="pendente_planejador",
-                erro=f"Dados conferidos, mas status final {status_final or 'não identificado'} não é PREPARED.",
+                erro=(f"OT {numero}; campo Status da OT; esperado PREPARED; encontrado "
+                      f"'{status_final or '—'}'; falha: status final não foi confirmado."),
             )
             return final
-        final["situacao_consulta"] = "planejada"
+        dados_finais = final.get("dados_adicionais") or {}
+        campos_finais = dados_finais.get("campos_ordem") or {
+            "Início planejado": final.get("inicio_planejado"),
+            "Final planejado": final.get("termino_planejado"),
+        }
+        divergencias = self._divergencias_datas(
+            numero, campos_finais, inicio_plano, fim_plano,
+        )
+        divergencias.extend(self._divergencias_atribuicoes(
+            dados_finais.get("atribuicoes", []), atribuicoes, numero, inicio_minimo=inicio_plano,
+        ))
+        if divergencias:
+            raise FalhaGravacao("; ".join(divergencias))
+        final["situacao_consulta"] = (
+            "ja_planejada" if status == "PREPARED" and datas_ok and not linhas_alvo and not linhas_para_limpar
+            else "planejada"
+        )
         observacoes += [f"aviso do BMA {mensagem}" for mensagem in mensagens]
         if observacoes:
             final["dados_adicionais"]["observacoes"] = observacoes
@@ -1004,7 +1416,8 @@ class PlanningReadMixin:
             self._verificar_leitura(monitor_id, driver)
             tentativa += 1
             self._replace_input(
-                self._aguardar(driver, campo, 30, f"Campo {coluna} da linha {linha + 1} ausente."), valor,
+                self._aguardar(driver, campo, 30, f"Campo {coluna} da linha {linha + 1} ausente."),
+                valor if valor else Keys.BACKSPACE,
                 focus_on_table_filter_interception=True,
             )
             try:
@@ -1020,40 +1433,39 @@ class PlanningReadMixin:
                     f"tentando novamente (tentativa {tentativa + 1}).",
                 )
 
-    def _preencher_atribuicao(self, monitor_id: str, driver, linha: int, atribuicao: dict, *, matricula=True):
+    def _preencher_atribuicao(
+        self, monitor_id: str, driver, linha: int, atribuicao: dict, *,
+        matricula=True, inicio_minimo: datetime | None = None,
+    ):
         dia = date.fromisoformat(atribuicao["dia"])
+        inicio_esperado = self._inicio_planejado_atribuicao(dia, inicio_minimo)
         if matricula:
             self._preencher_celula(
                 monitor_id, driver, linha, "mao de obra", atribuicao["laborcode"],
                 lambda valor: valor.upper().startswith(atribuicao["laborcode"]),
             )
         self._preencher_celula(
-            monitor_id, driver, linha, "inicio planejado", f"{dia.strftime('%d/%m/%Y')} 00:01",
-            lambda valor: bool(data := self._parse_maximo_datetime(valor)) and data.date() == dia,
+            monitor_id, driver, linha, "inicio planejado",
+            inicio_esperado.strftime("%d/%m/%Y %H:%M"),
+            lambda valor: self._parse_maximo_datetime(valor) == inicio_esperado,
         )
 
-    def _conferir_atribuicoes(self, monitor_id: str, driver, numero_ot: str, atribuicoes: list[dict]):
-        for tentativa in (1, 2):
-            linhas = self._ler_grade_aba(monitor_id, driver, "Atribuições", COLUNAS_ATRIBUICAO)["linhas"]
-            divergentes = []
-            for atribuicao in atribuicoes:
-                indice = next((i for i, linha in enumerate(linhas)
-                               if linha.get("mao de obra", "").upper().startswith(atribuicao["laborcode"])), None)
-                if indice is None:
-                    raise BMAServiceError(f"Matrícula {atribuicao['laborcode']} não ficou salva em Atribuições.")
-                data = self._parse_maximo_datetime(linhas[indice].get("inicio planejado"))
-                if not data or data.date() != date.fromisoformat(atribuicao["dia"]):
-                    divergentes.append((indice, atribuicao))
-            if not divergentes:
-                return
-            if tentativa == 2:
-                raise BMAServiceError(
-                    f"Data planejada divergente em Atribuições da OT {numero_ot} após salvar "
-                    f"({', '.join(a['laborcode'] for _, a in divergentes)}).",
-                )
-            for indice, atribuicao in divergentes:
-                self._preencher_atribuicao(monitor_id, driver, indice, atribuicao, matricula=False)
-            self._salvar_e_aguardar(monitor_id, driver, f"datas das atribuições da OT {numero_ot}")
+    def _limpar_atribuicao(self, monitor_id: str, driver, linha: int):
+        for coluna in ("mao de obra", "inicio planejado"):
+            self._preencher_celula(
+                monitor_id, driver, linha, coluna, "", lambda valor: not valor.strip(),
+            )
+
+    def _conferir_atribuicoes(
+        self, monitor_id: str, driver, numero_ot: str, atribuicoes: list[dict],
+        *, inicio_minimo: datetime | None = None,
+    ):
+        linhas = self._ler_grade_aba(monitor_id, driver, "Atribuições", COLUNAS_ATRIBUICAO)["linhas"]
+        divergencias = self._divergencias_atribuicoes(
+            linhas, atribuicoes, numero_ot, inicio_minimo=inicio_minimo,
+        )
+        if divergencias:
+            raise BMAServiceError("; ".join(divergencias))
 
     def _salvar_e_aguardar(self, monitor_id: str, driver, contexto: str):
         self._save_current_order(driver)
@@ -1071,7 +1483,7 @@ class PlanningReadMixin:
 
         self._aguardar(
             driver, salvo, BMAService().timeout,
-            f"O BMA não confirmou o salvamento ({contexto}); verifique mensagens na janela do Firefox.",
+            f"O BMA não confirmou o salvamento ({contexto}); verifique mensagens na janela do Microsoft Edge.",
         )
 
     @staticmethod
@@ -1141,6 +1553,7 @@ class PlanningReadMixin:
                 monitor_id, stage="reading_order", current_order_index=indice, current_wonum=numero,
                 progress=10 + round(88 * (indice - 1) / total), message=f"Consultando OT {numero}...",
             )
+            interrompida = False
             for tentativa in (1, 2):
                 try:
                     resultado = self.planejar_ot(monitor_id, driver, ot)
@@ -1150,10 +1563,14 @@ class PlanningReadMixin:
                         raise
                     self._update(monitor_id, stage="authenticating", message=(
                         f"Sessão do BMA expirou durante a OT {numero}. "
-                        "Conclua o login/MFA no Firefox; o envio continuará."
+                        "Conclua o login/MFA no Microsoft Edge; o envio continuará."
                     ))
                     self.acessar_rastreamento_ordem(monitor_id, driver)
-                except (LeituraInterrompida, NavegadorIndisponivel):
+                except LeituraInterrompida as exc:
+                    resultado = resultado_ot(numero, situacao_consulta="interrompida", erro=str(exc))
+                    interrompida = True
+                    break
+                except NavegadorIndisponivel:
                     raise
                 except FalhaGravacao as exc:
                     resultado = resultado_ot(numero, situacao_consulta="erro", erro=str(exc))
@@ -1180,11 +1597,25 @@ class PlanningReadMixin:
                 planejadas=sum(1 for s in situacoes if s in SITUACOES_PLANEJADAS),
                 pendentes=sum(1 for s in situacoes if s in SITUACOES_PLANEJADOR),
                 com_erro=sum(1 for s in situacoes if s in SITUACOES_ERRO),
+                encerradas=sum(1 for s in situacoes if s in SITUACOES_ENCERRADAS),
+                interrompidas=sum(1 for s in situacoes if s in SITUACOES_INTERROMPIDAS),
                 completed_wonums=[item["numero_ot"] for item in resultados if item["situacao_consulta"] == "planejada"],
                 message=f"OT {numero}: {resultado['erro'] or 'planejada e conferida no BMA'}",
             )
+            if interrompida:
+                raise LeituraInterrompida(resultado["erro"] or "Leitura interrompida pelo usuário.")
             if resultado["situacao_consulta"] == "erro" and indice < total:
-                self._recuperar_tela(monitor_id, driver, numero)
+                try:
+                    self._recuperar_tela(monitor_id, driver, numero)
+                except (LeituraInterrompida, NavegadorIndisponivel):
+                    raise
+                except (BMAServiceError, WebDriverException) as exc:
+                    log.warning("[%s] tela após OT %s não recuperada; tentando a próxima OT: %s",
+                                monitor_id, numero, exc)
+                    self._update(
+                        monitor_id,
+                        message=f"OT {numero} registrada com erro; recuperação da tela falhou. Tentando a próxima OT.",
+                    )
         pendentes_mao_de_obra = [
             item for item in resultados
             if item["situacao_consulta"] == "pendente_planejador" and item.get("requisitos_mao_de_obra")
@@ -1225,7 +1656,7 @@ class PlanningReadMixin:
                         raise
                     self._update(monitor_id, stage="authenticating", message=(
                         f"Sessão do BMA expirou durante a revisão da OT {numero}. "
-                        "Conclua o login/MFA no Firefox; a conferência continuará."
+                        "Conclua o login/MFA no Microsoft Edge; a conferência continuará."
                     ))
                     self.acessar_rastreamento_ordem(monitor_id, driver)
                 except (LeituraInterrompida, NavegadorIndisponivel):
@@ -1350,7 +1781,7 @@ class PlanningReadMixin:
         try:
             url = driver.current_url
         except (NoSuchWindowException, InvalidSessionIdException) as exc:
-            raise NavegadorIndisponivel("A janela do Firefox usada pela leitura foi fechada.") from exc
+            raise NavegadorIndisponivel("A janela do Microsoft Edge usada pela leitura foi fechada.") from exc
         if any(host in url for host in (
             "auth.rbmanca4", "login-fed.michelin.com", "login.microsoftonline.com",
         )):

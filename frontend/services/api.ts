@@ -120,6 +120,7 @@ export type PlanejamentoEquipe = {
   fim: string;
   executantes: ExecutantePlanejado[];
   planejador?: string;
+  permitir_qualquer_usuario_bma?: boolean;
 };
 
 export type HistoricoEquipe = { id: number; salvo_em: string; planejamento: PlanejamentoEquipe };
@@ -148,6 +149,8 @@ export const listarEquipesSalvas = (setores: string[]) =>
   workforceRequest<EquipeSalva[]>(`equipes-salvas?${sectorQuery(setores)}`);
 export const salvarEquipeNomeada = (nome: string, planejamento: PlanejamentoEquipe, persistirAtual = true) =>
   workforceRequest<EquipeSalva>("equipes-salvas", "PUT", { nome, planejamento, persistir_atual: persistirAtual });
+export const excluirEquipeNomeada = (setores: string[], nome: string) =>
+  workforceRequest<{ deleted: boolean }>("equipes-salvas", "DELETE", { nome, setores });
 export const obterEquipePadrao = (setores: string[], planejador: string) =>
   workforceRequest<PlanejamentoEquipe | null>(`equipe-padrao?${sectorQuery(setores)}&planejador=${encodeURIComponent(planejador)}`);
 export const salvarEquipePadrao = (plan: PlanejamentoEquipe) =>
@@ -156,6 +159,8 @@ export const obterConferenciaNf = (setores: string[]) =>
   workforceRequest<ConferenciaNf>(`vinculos-nf?${sectorQuery(setores)}`);
 export const salvarVinculoNf = (setores: string[], sharepoint_id: number, orgid: string, matricula: string) =>
   workforceRequest<ConferenciaNf>("vinculos-nf", "PUT", { setores, sharepoint_id, orgid, matricula });
+export const removerVinculoNf = (setores: string[], sharepoint_id: number) =>
+  workforceRequest<ConferenciaNf>("vinculos-nf", "DELETE", { setores, sharepoint_id });
 
 export async function obterEquipe(setores: string[]): Promise<PlanejamentoEquipe | null> {
   const query = new URLSearchParams();
@@ -197,7 +202,7 @@ export type SyncRun = {
   eventos: SyncEvent[];
 };
 
-export const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+export const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
 
 export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   try {
@@ -255,16 +260,25 @@ export async function getOtHistory(busca = "", tipo: OtHistoryType = "todas"): P
 }
 
 export async function sincronizarOrdensTrabalho(
-  setores: string[],
+  setores: string[], fontes: string[] = ["databricks"],
 ): Promise<{ job_id: string }> {
   const response = await apiFetch(`${API_URL}/api/planejamento/sincronizar`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ setores }),
+    body: JSON.stringify({ setores, fontes }),
   });
   if (!response.ok) {
     throw new Error(await parseError(response));
   }
+  return response.json();
+}
+
+export async function limparOrdensLocais(setores: string[]): Promise<{ removed: number; setores: string[] }> {
+  const response = await apiFetch(`${API_URL}/api/planejamento/ots`, {
+    method: "DELETE", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ setores, fontes: ["databricks"] }),
+  });
+  if (!response.ok) throw new Error(await parseError(response));
   return response.json();
 }
 
@@ -284,10 +298,11 @@ export async function obterUltimaSincronizacao(): Promise<SyncRun | null> {
   return response.json();
 }
 
-export async function listarOrdensTrabalho(setores: string[], statuses: string[] = []): Promise<OrdemTrabalho[]> {
+export async function listarOrdensTrabalho(setores: string[], statuses: string[] = [], worktypes: string[] = []): Promise<OrdemTrabalho[]> {
   const query = new URLSearchParams();
   setores.forEach((setor) => query.append("setor", setor));
   statuses.forEach((status) => query.append("status", status));
+  worktypes.forEach((worktype) => query.append("worktype", worktype));
   const response = await apiFetch(`${API_URL}/api/planejamento/ots?${query.toString()}`);
   if (!response.ok) {
     throw new Error(await parseError(response));

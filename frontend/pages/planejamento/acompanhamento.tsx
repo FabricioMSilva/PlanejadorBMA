@@ -48,8 +48,8 @@ export default function FollowUpPage() {
       </header>
       <p className="rounded-lg border border-amber-400/20 bg-amber-400/5 p-4 text-xs text-amber-100">Confirmações e PDFs são locais ao projeto. BMA e SharePoint aguardam configuração. O identificador do planejador é declarado, não uma aprovação autenticada.</p>
       <div className="flex flex-wrap gap-3">
-        <input className="min-w-64 flex-1 rounded-lg border border-white/15 bg-[#081729] p-3 text-sm text-white" aria-label="Buscar planejamentos" placeholder="Setor, planejador ou data dd/mm/aaaa" value={search} onChange={(e) => setSearch(e.target.value)} />
-        <select className="rounded-lg border border-white/15 bg-[#081729] p-3 text-sm text-white" aria-label="Status do planejamento" value={status} onChange={(e) => setStatus(e.target.value)}><option value="">Todos os status</option><option value="rascunho">Rascunhos</option><option value="confirmado">Confirmados localmente</option></select>
+        <input className="min-w-64 flex-1 rounded-lg border border-border bg-surface-elevated p-3 text-sm text-foreground placeholder:text-muted-foreground" aria-label="Buscar planejamentos" placeholder="Setor, planejador ou data dd/mm/aaaa" value={search} onChange={(e) => setSearch(e.target.value)} />
+        <select className="rounded-lg border border-border bg-surface-elevated p-3 text-sm text-foreground" aria-label="Status do planejamento" value={status} onChange={(e) => setStatus(e.target.value)}><option value="">Todos os status</option><option value="rascunho">Rascunhos</option><option value="confirmado">Confirmados localmente</option></select>
       </div>
       {error && <p role="alert" className="text-sm text-rose-300">{error}</p>}
       {message && <p role="status" className="text-sm text-emerald-300">{message}</p>}

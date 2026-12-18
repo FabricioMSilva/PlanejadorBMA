@@ -6,7 +6,7 @@ export default function Document() {
     <Html lang="pt-BR" data-theme={DEFAULT_THEME} suppressHydrationWarning>
       <Head>
         <meta name="application-name" content="Planning & Scheduling Michelin" />
-        <meta name="description" content="Planning & Scheduling Michelin · Planejamento e Programação da Manutenção" />
+        <meta name="description" content="Planning & Scheduling Michelin · Planejamento e Programação da Manutenção · Desenvolvido por Fabricio Silva" />
         <link rel="icon" type="image/png" href="/assets/brand/nfe-icon.png" />
         <script dangerouslySetInnerHTML={{ __html: THEME_BOOT_SCRIPT }} />
       </Head>

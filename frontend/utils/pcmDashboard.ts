@@ -1,14 +1,25 @@
 import type { CalendarioTurnos, MaoDeObra, OrdemTrabalho, PlanejamentoEquipe } from "@/services/api";
 import { chaveExecutante, horasExecutante, periodoValido } from "@/utils/laborPlanning";
-import { cellText, getWorkType, hasExistingPlanningInfo, isCorrectiveAvailable, planningStatus } from "@/utils/orderFilters";
+import { cellText, getWorkType, hasExistingPlanningInfo, isCorrectiveAvailable, planningStatus, normalize } from "@/utils/orderFilters";
 
 export const numberFormat = new Intl.NumberFormat("pt-BR", { maximumFractionDigits: 1 });
 export const formatNumber = (value: number | null) => value === null ? "—" : numberFormat.format(value);
 const dateFormatter = new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Sao_Paulo" });
 export function localDate(value: string): string | null {
-  if (/^\d{4}-\d{2}-\d{2}$/.test(value) && periodoValido(value, value)) return value;
-  const date = new Date(value);
-  return value && Number.isFinite(date.getTime()) ? dateFormatter.format(date) : null;
+  const raw = String(value ?? "").trim();
+  if (!raw) return null;
+  const dateOnly = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (dateOnly) {
+    const date = `${dateOnly[1]}-${dateOnly[2]}-${dateOnly[3]}`;
+    return periodoValido(date, date) ? date : null;
+  }
+  const brazilianDate = raw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[ T].*)?$/);
+  if (brazilianDate) {
+    const date = `${brazilianDate[3]}-${brazilianDate[2].padStart(2, "0")}-${brazilianDate[1].padStart(2, "0")}`;
+    return periodoValido(date, date) ? date : null;
+  }
+  const date = new Date(raw);
+  return Number.isFinite(date.getTime()) ? dateFormatter.format(date) : null;
 }
 export function orderInPeriod(order: OrdemTrabalho, start: string, end: string): boolean {
   if (!periodoValido(start, end)) return false;
@@ -38,17 +49,141 @@ export function numericField(order: OrdemTrabalho, key: string): number | null {
 export function isPreventiveOrder(order: OrdemTrabalho): boolean {
   return ["I", "S"].includes(getWorkType(order)) && /^PM/i.test(cellText(order, "description").trim());
 }
+function assignmentText(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  if (typeof value !== "object") return String(value).trim();
+  const nested = value as Record<string, unknown>;
+  return String(nested.value ?? nested._value ?? nested.description ?? "").trim();
+}
+
+function assignmentStatus(row: Record<string, unknown>): string {
+  const nestedColumns = row.colunas && typeof row.colunas === "object"
+    ? row.colunas as Record<string, unknown>
+    : {};
+  return String(
+    row.assignment_status ?? row.assignmentStatus ?? row.status_atribuicao
+      ?? row.status_da_atribuicao ?? nestedColumns.assignment_status
+      ?? nestedColumns.assignmentStatus ?? nestedColumns["status da atribuição"]
+      ?? nestedColumns.status_atribuicao ?? "",
+  ).trim().toUpperCase();
+}
+
+export function hasAssignedLabor(order: OrdemTrabalho): boolean {
+  const dados = order.dados && typeof order.dados === "object" ? order.dados as Record<string, unknown> : {};
+  const nested = dados.dados_adicionais && typeof dados.dados_adicionais === "object"
+    ? dados.dados_adicionais as Record<string, unknown>
+    : {};
+  const sources: unknown[] = [nested.atribuicoes, dados.atribuicoes, dados.assignments];
+  for (const source of sources) {
+    if (!Array.isArray(source)) continue;
+    for (const item of source) {
+      if (!item || typeof item !== "object") continue;
+      const row = item as Record<string, unknown>;
+      const status = assignmentStatus(row);
+      if (["UNASSIGNED", "WAITASGN", "NOT_ASSIGNED", "NOT ASSIGNED"].includes(status)) continue;
+      const labor = assignmentText(row.laborcode ?? row.labor_code ?? row.matricula ?? row["mao de obra"] ?? row["mão de obra"]);
+      if (labor) return true;
+    }
+  }
+  const wplabor = dados.wplabor;
+  if (Array.isArray(wplabor)) {
+    for (const item of wplabor) {
+      if (!item || typeof item !== "object") continue;
+      const row = item as Record<string, unknown>;
+      const status = assignmentStatus(row);
+      if (["UNASSIGNED", "WAITASGN", "NOT_ASSIGNED", "NOT ASSIGNED"].includes(status)) continue;
+      const labor = assignmentText(row.laborcode ?? row.labor_code ?? row.matricula ?? row["mao de obra"] ?? row["mão de obra"]);
+      if (labor) return true;
+    }
+  }
+  return false;
+}
+
+export function isAlreadyPlannedOrder(order: OrdemTrabalho): boolean {
+  return order.status.trim().toUpperCase() === "PREPARED"
+    && !!localDate(cellText(order, "schedstart"))
+    && hasAssignedLabor(order);
+}
+
+export function isWaitingForPlanningOrder(order: OrdemTrabalho): boolean {
+  const status = order.status.trim().toUpperCase();
+  if (["WFSCH", "WSCH"].includes(status)) return true;
+  if (status !== "PREPARED") return false;
+  return !localDate(cellText(order, "schedstart")) || !hasAssignedLabor(order);
+}
+
+export function isStartWithinPlanningPeriod(order: OrdemTrabalho, start: string, end: string): boolean {
+  if (!periodoValido(start, end)) return false;
+  const targetStart = localDate(cellText(order, "targstartdate"));
+  const targetFinish = localDate(cellText(order, "targcompdate"));
+  const notBefore = localDate(cellText(order, "sneconstraint"));
+
+  const dateInside = (date: string | null) => !!date && date >= start && date <= end;
+  const targetInside = dateInside(targetStart) || dateInside(targetFinish);
+  if (targetInside) return true;
+
+  return !!notBefore && notBefore >= start && notBefore <= end
+    && (!!targetStart || !!targetFinish)
+    && (!targetStart || (targetStart >= start && targetStart <= end))
+    && (!targetFinish || (targetFinish >= start && targetFinish <= end));
+}
+
+export function isFutureStartOrder(order: OrdemTrabalho, periodStart: string | Date = new Date(), periodEnd = ""): boolean {
+  if (periodStart instanceof Date) {
+    const todayDate = dateFormatter.format(periodStart);
+    const start = localDate(cellText(order, "sneconstraint"));
+    return !!start && start > todayDate;
+  }
+  if (!periodoValido(periodStart, periodEnd)) return false;
+  const notBefore = localDate(cellText(order, "sneconstraint"));
+  const targetStart = localDate(cellText(order, "targstartdate"));
+  const targetFinish = localDate(cellText(order, "targcompdate"));
+  if (!notBefore) return false;
+  if (notBefore > periodEnd) return false;
+  return (!!targetStart && targetStart > periodEnd) || (!!targetFinish && targetFinish > periodEnd);
+}
+
+export function isOverdueForPlanningPeriod(order: OrdemTrabalho, periodStart: string): boolean {
+  if (!periodoValido(periodStart, periodStart)) return false;
+  const status = order.status.trim().toUpperCase();
+  const deadline = localDate(cellText(order, "fnlconstraint"));
+  if (!deadline || deadline >= periodStart) return false;
+  if (["WFSCH", "WSCH"].includes(status)) return true;
+  if (status === "PREPARED") return !isAlreadyPlannedOrder(order);
+  return false;
+}
+
+export function isOverdueUnplannedOrder(order: OrdemTrabalho, today = new Date()): boolean {
+  const status = order.status.trim().toUpperCase();
+  if (!["PREPARED", "WFSCH", "WSCH"].includes(status)) return false;
+  if (localDate(cellText(order, "schedstart"))) return false;
+  if (hasAssignedLabor(order)) return false;
+  const deadline = localDate(cellText(order, "fnlconstraint"));
+  if (!deadline) return false;
+  const todayDate = dateFormatter.format(today);
+  return deadline < todayDate;
+}
+function orderInPlanningWindow(order: OrdemTrabalho, start: string, end: string): boolean {
+  return isCorrectiveAvailable(order) || isAlreadyPlannedOrder(order) || orderInPeriod(order, start, end);
+}
 function activePlanningOrders(orders: OrdemTrabalho[], period: { inicio: string; fim: string } | null) {
   if (!period || !periodoValido(period.inicio, period.fim)) return [];
   return orders.filter((order) => !["CAN", "CLOSE", "COMP", "HISTEDIT"].includes(order.status.toUpperCase())
-    && (isPreventiveOrder(order) || isCorrectiveAvailable(order))
-    && orderInPeriod(order, period.inicio, period.fim));
+    && (isPreventiveOrder(order) || isCorrectiveAvailable(order) || isAlreadyPlannedOrder(order))
+    && orderInPlanningWindow(order, period.inicio, period.fim));
 }
 function laborText(value: unknown): string {
   if (value === null || value === undefined) return "";
   if (typeof value !== "object") return String(value).trim();
   const nested = value as Record<string, unknown>;
   return String(nested.value ?? nested._value ?? nested.description ?? "").trim();
+}
+function laborHours(raw: string): number | null {
+  if (!raw) return null;
+  const clock = raw.match(/^(\d+):(\d{1,2})(?::(\d{1,2}))?$/);
+  const hours = clock ? Number(clock[1]) + Number(clock[2]) / 60 + Number(clock[3] ?? 0) / 3600
+    : Number(raw.includes(",") ? raw.replace(/\./g, "").replace(",", ".") : raw);
+  return Number.isFinite(hours) && hours >= 0 ? hours : null;
 }
 function laborLineComplete(line: unknown): boolean {
   if (!line || typeof line !== "object") return false;
@@ -57,10 +192,27 @@ function laborLineComplete(line: unknown): boolean {
   const quantity = laborText(row.quantidade ?? row.quantity);
   return !!specialty && !!quantity;
 }
+function laborLineHasSpecialty(line: unknown): boolean {
+  if (!line || typeof line !== "object") return false;
+  const row = line as Record<string, unknown>;
+  return !!laborText(row.especialidade ?? row.craft ?? row.craftid ?? row.specialty);
+}
 export function preparationOrders(
   orders: OrdemTrabalho[], period: { inicio: string; fim: string } | null,
 ): OrdemTrabalho[] {
   return activePlanningOrders(orders, period).filter((order) => {
+    const labor = order.dados.wplabor;
+    if (getWorkType(order) === "E" && (!Array.isArray(labor) || !labor.some(laborLineHasSpecialty))) return false;
+    if (!Array.isArray(labor)) return true;
+    const populated = labor.filter((line) => line && typeof line === "object"
+      && Object.values(line as Record<string, unknown>).some((value) => laborText(value)));
+    return !populated.length || populated.some((line) => !laborLineComplete(line));
+  });
+}
+export function selectedPreparationOrders(orders: OrdemTrabalho[]): OrdemTrabalho[] {
+  return orders.filter((order) => {
+    if (["CAN", "CLOSE", "COMP", "HISTEDIT"].includes(order.status.toUpperCase())) return false;
+    if (!isPreventiveOrder(order) && !isCorrectiveAvailable(order) && !isAlreadyPlannedOrder(order)) return false;
     const labor = order.dados.wplabor;
     if (!Array.isArray(labor)) return true;
     const populated = labor.filter((line) => line && typeof line === "object"
@@ -87,11 +239,8 @@ export function specialtyPareto(
       const nested = raw && typeof raw === "object" ? raw as Record<string, unknown> : null;
       const specialty = String(nested?.value ?? nested?._value ?? nested?.description ?? raw ?? "").trim();
       const rawHours = laborText(values["horas normais"] ?? values.horas_normais ?? values.laborhrs ?? values.hours);
-      const clock = rawHours.match(/^(\d+):(\d{1,2})(?::(\d{1,2}))?$/);
-      const parsedHours = clock
-        ? Number(clock[1]) + Number(clock[2]) / 60 + Number(clock[3] ?? 0) / 3600
-        : Number(rawHours.includes(",") ? rawHours.replace(/\./g, "").replace(",", ".") : rawHours);
-      if (specialty && rawHours && Number.isFinite(parsedHours) && parsedHours >= 0) {
+      const parsedHours = laborHours(rawHours);
+      if (specialty && parsedHours !== null) {
         hoursBySpecialty.set(specialty, (hoursBySpecialty.get(specialty) ?? 0) + parsedHours);
       }
     }
@@ -132,9 +281,10 @@ export function buildDashboard(
 ) {
   const openOrders = orders.filter((order) => !["CAN", "CLOSE", "COMP", "HISTEDIT"].includes(order.status.toUpperCase()));
   const periodFilterActive = !!period && periodoValido(period.inicio, period.fim);
-  const planningOrders = openOrders.filter((order) => isPreventiveOrder(order) || isCorrectiveAvailable(order));
+  const planningOrders = openOrders.filter((order) => isPreventiveOrder(order)
+    || isCorrectiveAvailable(order) || isAlreadyPlannedOrder(order));
   const sectorPending = periodFilterActive ? planningOrders : openOrders;
-  const pending = periodFilterActive ? planningOrders.filter((order) => orderInPeriod(order, period.inicio, period.fim))
+  const pending = periodFilterActive ? planningOrders.filter((order) => orderInPlanningWindow(order, period.inicio, period.fim))
     : requirePeriod ? [] : openOrders;
   const people = new Map((labor?.profissionais ?? []).map((person) => [chaveExecutante(person), person]));
   const days = plan ? daysBetween(plan.inicio, plan.fim) : [];
@@ -217,3 +367,74 @@ export function buildDashboard(
   };
 }
 export type PcmData = ReturnType<typeof buildDashboard>;
+
+export function specialtyResourceSummary(
+  orders: OrdemTrabalho[], period: { inicio: string; fim: string } | null,
+  team: PcmData["team"], capacityReady: boolean, names: Map<string, string> = new Map(),
+) {
+  const groups = new Map<string, {
+    code: string; name: string; activities: Set<string>; missing: Set<string>;
+    hours: number; knownHours: number; people: Set<string>; availableHours: number;
+  }>();
+  const groupFor = (code: string, name?: string) => {
+    let group = groups.get(code);
+    if (!group) {
+      group = { code, name: names.get(code) || name || code, activities: new Set(), missing: new Set(),
+        hours: 0, knownHours: 0, people: new Set(), availableHours: 0 };
+      groups.set(code, group);
+    } else if (name && group.name === code) group.name = name;
+    return group;
+  };
+  const uniqueOrders = new Map(activePlanningOrders(orders, period).map(order => [`${order.siteid}:${order.wonum}`, order]));
+  for (const [key, order] of uniqueOrders) {
+    const rows = order.dados.wplabor;
+    if (!Array.isArray(rows)) continue;
+    for (const row of rows) {
+      if (!row || typeof row !== "object") continue;
+      const values = row as Record<string, unknown>;
+      const code = laborText(values.especialidade ?? values.craft ?? values.craftid);
+      if (!code) continue;
+      const group = groupFor(code);
+      group.activities.add(key);
+      const hours = laborHours(laborText(values["horas normais"] ?? values.horas_normais ?? values.laborhrs ?? values.hours));
+      if (hours === null) group.missing.add(key);
+      else { group.hours += hours; group.knownHours += 1; }
+    }
+  }
+  for (const row of team) {
+    if (!row.person || !row.craft) continue;
+    const group = groupFor(row.member.funcao, row.craft.descricao ?? undefined);
+    const person = chaveExecutante(row.member);
+    if (group.people.has(person)) continue;
+    group.people.add(person);
+    group.availableHours += row.hours?.horas ?? 0;
+  }
+  return [...groups.values()].map(group => ({
+    code: group.code, name: group.name, activities: group.activities.size,
+    requiredHours: group.knownHours ? group.hours : group.activities.size ? null : 0,
+    missingEstimates: group.missing.size,
+    availablePeople: capacityReady ? group.people.size : null,
+    availableHours: capacityReady ? group.availableHours : null,
+  })).sort((left, right) => (right.requiredHours ?? 0) - (left.requiredHours ?? 0)
+    || left.name.localeCompare(right.name, "pt-BR"));
+}
+
+export type SpecialtyResource = ReturnType<typeof specialtyResourceSummary>[number];
+export function specialtyResourceStatus(row: SpecialtyResource) {
+  if (row.missingEstimates || row.requiredHours === null) return "partial" as const;
+  if (row.availableHours === null) return "unconfirmed" as const;
+  return row.availableHours < row.requiredHours ? "deficit" as const : "available" as const;
+}
+export function filterSpecialtyResources(rows: SpecialtyResource[], query: string,
+  status: "all" | ReturnType<typeof specialtyResourceStatus>,
+  sort: "requiredHours" | "availableHours" | "activities" | "name", direction: "asc" | "desc",
+) {
+  const search = normalize(query.trim());
+  return rows.filter(row => row.activities > 0 && normalize(`${row.code} ${row.name}`).includes(search)
+    && (status === "all" || specialtyResourceStatus(row) === status)).sort((left, right) => {
+      if (sort === "name") return (direction === "asc" ? 1 : -1) * left.name.localeCompare(right.name, "pt-BR");
+      const first = left[sort], second = right[sort];
+      if (first === null || second === null) return first === second ? left.name.localeCompare(right.name, "pt-BR") : first === null ? 1 : -1;
+      return (direction === "asc" ? first - second : second - first) || left.name.localeCompare(right.name, "pt-BR");
+    });
+}

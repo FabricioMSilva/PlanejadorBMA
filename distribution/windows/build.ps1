@@ -4,7 +4,7 @@ param(
     [string]$SevenZipExe,
     [string]$BuildDirectory,
     [string]$NodeExe = 'node',
-    [string]$AppVersion = "1.0.1"
+    [string]$AppVersion = "1.0.8"
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,7 +14,8 @@ $Build = if ($BuildDirectory) { [IO.Path]::GetFullPath($BuildDirectory) } else {
 $Tools = Join-Path $Build 'tools'
 $Downloads = Join-Path $Build 'downloads'
 $Payload = Join-Path $Build 'payload'
-$Output = Join-Path $Root 'dist'
+$Output = Join-Path $Root 'dist-installer'
+$StagedData = Join-Path $Build 'staged-data'
 $Lock = Get-Content -Raw (Join-Path $PSScriptRoot 'vendor-lock.json') | ConvertFrom-Json
 
 if (-not [Environment]::Is64BitOperatingSystem) { throw 'Windows x64 is required.' }
@@ -89,16 +90,23 @@ Invoke-Checked $BuildPython @('-c', "import struct,sys; assert struct.calcsize('
 Invoke-Checked $BuildPython @('-m', 'pip', 'install', '-r', (Join-Path $PSScriptRoot 'build-requirements.txt'))
 
 if (Test-Path $Payload) { Remove-Item -Recurse -Force -LiteralPath $Payload }
+if (Test-Path $StagedData) { Remove-Item -Recurse -Force -LiteralPath $StagedData }
 New-Item -ItemType Directory -Force -Path $Payload | Out-Null
+Invoke-Checked $BuildPython @((Join-Path $PSScriptRoot 'stage_data.py'), $Root, $StagedData)
 Invoke-Checked $BuildPython @((Join-Path $PSScriptRoot 'build_assets.py'), $Root, $Build, $Payload)
 
 $oldIcon = [Environment]::GetEnvironmentVariable('BMA_BUILD_ICON')
+$oldStagedData = [Environment]::GetEnvironmentVariable('BMA_STAGED_DATA')
 $env:BMA_BUILD_ICON = Join-Path $Build 'planning.ico'
+$env:BMA_STAGED_DATA = $StagedData
 try {
     Invoke-Checked $BuildPython @('-m', 'PyInstaller', '--noconfirm', '--clean',
         '--distpath', (Join-Path $Build 'frozen'), '--workpath', (Join-Path $Build 'pyinstaller'),
         (Join-Path $PSScriptRoot 'PlanningScheduling.spec'))
-} finally { [Environment]::SetEnvironmentVariable('BMA_BUILD_ICON', $oldIcon) }
+} finally {
+    [Environment]::SetEnvironmentVariable('BMA_BUILD_ICON', $oldIcon)
+    [Environment]::SetEnvironmentVariable('BMA_STAGED_DATA', $oldStagedData)
+}
 Copy-Item -Recurse -Force -Path (Join-Path $Build 'frozen\PlanningScheduling\*') -Destination $Payload
 
 $nodeVersion = (& $NodeExe --version).Trim()
@@ -121,28 +129,30 @@ Copy-Item (Join-Path $nodeSource 'LICENSE') (Join-Path $Payload 'licenses\node\L
 
 Invoke-Checked $NodeExe @((Join-Path $PSScriptRoot 'build_frontend.cjs'), $Build, 'standalone')
 
-$firefoxArchive = Get-VerifiedDownload $Lock.firefox 'firefox-esr.exe'
-Assert-Publisher $firefoxArchive 'Mozilla'
-$firefoxExtract = Join-Path $Build 'firefox-extracted'
-if (Test-Path $firefoxExtract) { Remove-Item -Recurse -Force -LiteralPath $firefoxExtract }
-Invoke-Checked $Seven @('x', $firefoxArchive, "-o$firefoxExtract", '-y')
-New-Item -ItemType Directory -Force -Path (Join-Path $Payload 'browser') | Out-Null
-Copy-Item -Recurse -Force -Path (Join-Path $firefoxExtract 'core') -Destination (Join-Path $Payload 'browser\firefox')
-$policyDirectory = Join-Path $Payload 'browser\firefox\distribution'
-New-Item -ItemType Directory -Force -Path $policyDirectory | Out-Null
-Copy-Item (Join-Path $PSScriptRoot 'firefox-policies.json') (Join-Path $policyDirectory 'policies.json')
-$geckoZip = Get-VerifiedDownload $Lock.geckodriver 'geckodriver-win64.zip'
-Expand-Archive -LiteralPath $geckoZip -DestinationPath (Join-Path $Payload 'browser') -Force
-New-Item -ItemType Directory -Force -Path (Join-Path $Payload 'licenses\geckodriver') | Out-Null
-Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/mozilla/geckodriver/v$($Lock.geckodriver.version)/LICENSE" -OutFile (Join-Path $Payload 'licenses\geckodriver\LICENSE') -TimeoutSec 60
+$edgeDriverZip = Get-VerifiedDownload $Lock.edgedriver "edgedriver-$($Lock.edgedriver.version)-win64.zip"
+$edgeDriverExtract = Join-Path $Build 'edgedriver-extracted'
+if (Test-Path $edgeDriverExtract) { Remove-Item -Recurse -Force -LiteralPath $edgeDriverExtract }
+Expand-Archive -LiteralPath $edgeDriverZip -DestinationPath $edgeDriverExtract
+$edgeDriver = Join-Path $edgeDriverExtract 'msedgedriver.exe'
+Assert-Publisher $edgeDriver 'Microsoft Corporation'
+New-Item -ItemType Directory -Force -Path (Join-Path $Payload 'browser'),
+    (Join-Path $Payload 'licenses\edgedriver') | Out-Null
+Copy-Item $edgeDriver (Join-Path $Payload 'browser\msedgedriver.exe')
+Copy-Item (Join-Path $edgeDriverExtract 'Driver_Notes\LICENSE') (Join-Path $Payload 'licenses\edgedriver\LICENSE')
+Copy-Item (Join-Path $edgeDriverExtract 'Driver_Notes\EULA') (Join-Path $Payload 'licenses\edgedriver\EULA')
 Copy-Item (Join-Path $PSScriptRoot 'DISTRIBUTION-NOTICE.txt') $Payload
 Invoke-Checked $BuildPython @((Join-Path $PSScriptRoot 'build_assets.py'), $Root, $Build, $Payload)
 
 $forbidden = @(Get-ChildItem -LiteralPath $Payload -Recurse -Force -File | Where-Object {
-    $_.Extension -in @('.db', '.sqlite', '.sqlite3', '.pfx', '.p12', '.key') -or
+    $inPackagedData = $_.FullName -match '\\database\\data\\'
+    $containsPrivateKey = $_.Extension -eq '.pem' -and
+        [IO.File]::ReadAllText($_.FullName) -match '-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'
+    (($_.Extension -in @('.db', '.sqlite', '.sqlite3') -and -not $inPackagedData) -or
+    $_.Extension -in @('.pfx', '.p12', '.key', '.token', '.db-wal', '.db-shm', '.db-journal') -or $containsPrivateKey) -or
     $_.Name -like '.env*' -or $_.Name -in @('cookies.sqlite', 'logins.json', 'key4.db') -or
-    $_.FullName -match '\\FirefoxProfile\\|\\uploads\\' -or
-    ($_.FullName -match '\\database\\data\\' -and $_.Name -ne 'funcionario.json')
+    $_.Name -in @('credentials.json', 'secrets.json', 'authenticated.marker') -or
+    $_.FullName -match '\\EdgeProfile\\|\\uploads\\' -or
+    $_.Name -like '*.partial'
 })
 if ($forbidden.Count) { throw "Personal or writable artifacts in payload: $($forbidden.FullName -join ', ')" }
 
@@ -159,7 +169,7 @@ foreach ($mode in @('self-test', 'smoke-test')) {
 $manifest = [ordered]@{
     application='Planning & Scheduling Michelin'; version=$AppVersion;
     builtUtc=[DateTime]::UtcNow.ToString('o'); node=$nodeVersion;
-    firefox=$Lock.firefox.version; geckodriver=$Lock.geckodriver.version;
+    edgeDriver=$Lock.edgedriver.version;
     vendorLock=$Lock; validation=@('self-test', 'smoke-test');
     files=@(Get-ChildItem -LiteralPath $Payload -Recurse -File | ForEach-Object {
         @{path=$_.FullName.Substring($Payload.Length + 1).Replace('\','/'); sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
@@ -167,6 +177,6 @@ $manifest = [ordered]@{
 }
 $manifest | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 (Join-Path $Payload 'distribution-manifest.json')
 Invoke-Checked $InnoCompiler @("/DPayloadDir=$Payload", "/DBuildDir=$Build", "/DOutputDir=$Output", "/DAppVersion=$AppVersion", (Join-Path $PSScriptRoot 'installer.iss'))
-$setupPath = Join-Path $Output "Planning-Scheduling-Setup-$AppVersion.exe"
+$setupPath = Join-Path $Output 'Instalador_BMA_Intranet.exe'
 Get-FileHash -LiteralPath $setupPath -Algorithm SHA256 | Format-List
 Write-Host "Installer ready: $setupPath"

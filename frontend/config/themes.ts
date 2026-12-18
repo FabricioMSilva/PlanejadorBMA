@@ -1,27 +1,27 @@
 export const THEMES = [
   {
-    id: "michelin-professional",
-    name: "Michelin Professional",
-    description: "Claro e institucional, com cabeçalho azul Michelin.",
+    id: "michelin-blue",
+    name: "MICHELIN BLUE",
+    description: "Corporate Blue Premium · azul institucional e amarelo Michelin.",
     preview: { background: "#F1F4F9", header: "#27509B", card: "#FFFFFF", accent: "#FCE500" },
   },
   {
-    id: "command-center",
-    name: "Command Center",
-    description: "Escuro azul-marinho para acompanhamento prolongado.",
-    preview: { background: "#051026", header: "#00205B", card: "#0B1E3F", accent: "#FCE500" },
+    id: "michelin-white",
+    name: "MICHELIN WHITE",
+    description: "Executive Minimal · superfícies brancas e leitura limpa.",
+    preview: { background: "#F8FAFC", header: "#FFFFFF", card: "#FFFFFF", accent: "#27509B" },
   },
   {
-    id: "executive-light",
-    name: "Executive Light",
-    description: "Minimalista para reuniões e análise gerencial.",
-    preview: { background: "#FAFBFC", header: "#FFFFFF", card: "#FFFFFF", accent: "#27509B" },
+    id: "michelin-purple",
+    name: "MICHELIN PURPLE",
+    description: "Executive Purple Dark · roxo profundo e amarelo de sinalização.",
+    preview: { background: "#17111F", header: "#241630", card: "#2E203B", accent: "#FCE500" },
   },
 ] as const;
 
 export type ThemeId = (typeof THEMES)[number]["id"];
 
-export const DEFAULT_THEME: ThemeId = "michelin-professional";
+export const DEFAULT_THEME: ThemeId = "michelin-blue";
 export const THEME_STORAGE_KEY = "psm-theme";
 export const REDUCED_MOTION_STORAGE_KEY = "psm-reduced-motion";
 

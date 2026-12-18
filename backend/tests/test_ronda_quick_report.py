@@ -156,6 +156,7 @@ class RondaQuickReportTests(unittest.TestCase):
         with (
             patch.object(ronda_quick_report, "_find", side_effect=find) as find,
             patch.object(ronda_quick_report, "_find_all", side_effect=AssertionError("unexpected frame traversal")),
+            patch.object(ronda_quick_report, "_loading_overlay", return_value=None),
             patch.object(ronda_quick_report, "_value", return_value="COMP"),
             patch.object(ronda_quick_report, "WebDriverWait") as wait,
         ):
@@ -167,15 +168,59 @@ class RondaQuickReportTests(unittest.TestCase):
         ok_button.click.assert_called_once_with()
         self.assertIn("button[title='OK']", [call.args[2] for call in find.call_args_list])
 
+    def test_complete_workflow_waits_for_loading_overlay_before_routing(self):
+        driver = unittest.mock.Mock()
+        driver.execute_script.return_value = "Completar a Ordem de Trabalho"
+        route_button = unittest.mock.Mock()
+        route_button.is_displayed.return_value = True
+        route_button.is_enabled.return_value = True
+        dialog = unittest.mock.Mock()
+        dialog.is_displayed.return_value = True
+        option = unittest.mock.Mock()
+        option.is_displayed.return_value = True
+        option.is_selected.return_value = True
+        ok_button = unittest.mock.Mock()
+        ok_button.is_displayed.return_value = True
+        ok_button.is_enabled.return_value = True
+        candidates = {
+            "a[title='Rotear Workflow']": route_button,
+            "#inputwf-hb": dialog,
+            "//input[@type='radio'] | //*[@role='radio']": option,
+            "button[title='OK']": ok_button,
+        }
+
+        def find(_driver, _by, selector, predicate):
+            candidate = candidates[selector]
+            return candidate if predicate(candidate) else None
+
+        loading_states = [unittest.mock.Mock(), None]
+        with (
+            patch.object(ronda_quick_report, "_find", side_effect=find),
+            patch.object(ronda_quick_report, "_find_all", side_effect=AssertionError("unexpected frame traversal")),
+            patch.object(ronda_quick_report, "_loading_overlay", side_effect=loading_states) as loading_overlay,
+            patch.object(ronda_quick_report, "_value", return_value="COMP"),
+            patch.object(ronda_quick_report, "WebDriverWait") as wait,
+        ):
+            wait.return_value.until.side_effect = lambda condition: condition(driver) or condition(driver)
+            ronda_quick_report._complete_workflow(driver, timeout=1)
+
+        self.assertEqual(loading_overlay.call_count, 2)
+        route_button.click.assert_called_once_with()
+        ok_button.click.assert_called_once_with()
+
     def test_fill_sets_input_value_without_keyboard_navigation(self):
         driver = unittest.mock.Mock()
         control = unittest.mock.Mock()
+        control.get_attribute.return_value = "EQ123"
 
         with (
             patch.object(ronda_quick_report, "_dismiss_required_fields_message", return_value=False),
             patch.object(ronda_quick_report, "_loading_overlay", return_value=None),
             patch.object(ronda_quick_report, "_find_control", return_value=control),
-            patch.object(ronda_quick_report, "_value_matches", return_value=True),
+            patch.object(
+                ronda_quick_report, "_value_matches",
+                side_effect=AssertionError("field verification should reuse the control"),
+            ),
             patch.object(ronda_quick_report, "maximo_ui_loaded", return_value=True),
             patch.object(ronda_quick_report, "WebDriverWait") as wait,
         ):
@@ -189,10 +234,69 @@ class RondaQuickReportTests(unittest.TestCase):
         self.assertEqual(driver.execute_script.call_args.args[1:], (control, "EQ123"))
         control.send_keys.assert_not_called()
 
+    def test_field_confirmation_timeout_is_not_reported_as_direct_update_rejection(self):
+        driver = unittest.mock.Mock()
+        control = unittest.mock.Mock()
+
+        with (
+            patch.object(ronda_quick_report, "_dismiss_required_fields_message", return_value=False),
+            patch.object(ronda_quick_report, "_loading_overlay", return_value=None),
+            patch.object(ronda_quick_report, "_find_control", return_value=control),
+            patch.object(ronda_quick_report, "WebDriverWait") as wait,
+        ):
+            def wait_until(_condition):
+                if wait.return_value.until.call_count % 2:
+                    return control, False
+                raise ronda_quick_report.TimeoutException("confirmation timed out")
+
+            wait.return_value.until.side_effect = wait_until
+            with self.assertRaises(ronda_quick_report.BMAServiceError) as error:
+                ronda_quick_report._fill(driver, "Status do Equipamento", "NA")
+
+        self.assertIn("O valor do campo Status do Equipamento não foi confirmado", str(error.exception))
+        self.assertEqual(wait.return_value.until.call_count, 2)
+
+    def test_long_description_skips_frame_search_when_dialog_closes_after_ok(self):
+        driver = unittest.mock.Mock()
+        title_field = unittest.mock.Mock()
+        icon = unittest.mock.Mock()
+        icon.is_displayed.return_value = True
+        icon.get_attribute.side_effect = lambda name: "Descrição longa" if name == "alt" else ""
+        dialog = unittest.mock.Mock()
+        dialog.is_displayed.side_effect = [True, False]
+        dialog.text = "Descrição longa"
+        editor = unittest.mock.Mock()
+        editor.is_displayed.return_value = True
+        editor.is_enabled.return_value = True
+        editor.get_attribute.return_value = "Long description"
+        ok_button = unittest.mock.Mock()
+        ok_button.text = "OK"
+        ok_button.is_displayed.return_value = True
+        ok_button.is_enabled.return_value = True
+        dialog.find_elements.side_effect = [[editor], [ok_button]]
+
+        def find(_driver, _by, selector, predicate):
+            candidate = icon if selector == "img[alt],img[title],[aria-label]" else dialog
+            return candidate if predicate(candidate) else None
+
+        with (
+            patch.object(ronda_quick_report, "_find_control", return_value=title_field),
+            patch.object(ronda_quick_report, "_find", side_effect=find) as frame_search,
+            patch.object(ronda_quick_report, "WebDriverWait") as wait,
+        ):
+            wait.return_value.until.side_effect = lambda condition: condition(driver)
+            ronda_quick_report._set_long_description(driver, "Long description")
+
+        ok_button.click.assert_called_once_with()
+        self.assertEqual(frame_search.call_count, 2)
+        self.assertEqual(wait.return_value.until.call_count, 2)
+        self.assertEqual(wait.call_args_list[1].args[1], 2)
+
     def test_ronda_quick_report_fields_follow_the_explicit_sequence(self):
         steps = []
         order = {
-            "ronda": "Ronda",
+            "sharepoint_ids": [132, 133],
+            "ronda": "Ronda de equipamentos NF",
             "equipment": "EQ123",
             "location": "LOC1",
             "refers_to": "3 AVAIL",
@@ -227,7 +331,7 @@ class RondaQuickReportTests(unittest.TestCase):
             )
 
         self.assertEqual(steps, [
-            ("fill", "Ordem de Trabalho description", "SITE-NFE-Ronda", 0),
+            ("fill", "Ordem de Trabalho description", "SITE - NFE - Nº 132, 133 - RONDA DE EQUIPAMENTOS NF - 05/11/26", 0),
             ("long_description", "Long description"),
             ("fill", "Equipamento", "EQ123", 0),
             ("fill", "Local", "LOC1", 0),

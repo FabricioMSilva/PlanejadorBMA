@@ -8,9 +8,10 @@ sua propria identidade corporativa e conclui login/MFA quando solicitado.
 Nao sao fornecidos senhas, tokens, cookies ou dados operacionais do desenvolvedor.
 O pacote inclui o cadastro de referencia funcionario.json usado pelos vinculos SharePoint/BMA.
 
-Python, Node.js, Firefox, GeckoDriver e bibliotecas de terceiros permanecem
-sujeitos as respectivas licencas, incluidas na pasta licenses do aplicativo
-e nos arquivos de licenca do navegador. As marcas pertencem aos seus titulares.
+Python, Node.js, EdgeDriver e bibliotecas de terceiros permanecem sujeitos as
+respectivas licencas, incluidas na pasta licenses do aplicativo. Microsoft Edge
+e componente do Windows e mantem os termos da Microsoft. As marcas pertencem
+aos seus titulares.
 
 Dados e perfil do usuario ficam em %LOCALAPPDATA%\Michelin\PlanningScheduling.
 Atualizar ou desinstalar o aplicativo nao exclui automaticamente esses dados.

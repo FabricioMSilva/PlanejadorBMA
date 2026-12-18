@@ -3,6 +3,7 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_submodules, copy_metadata
 
 root = Path(SPECPATH).parents[1]
+staged_data = Path(os.environ["BMA_STAGED_DATA"])
 metadata = []
 for package in ("fastapi", "uvicorn", "pandas", "openpyxl", "xlrd", "python-multipart", "selenium", "reportlab"):
     metadata += copy_metadata(package, recursive=True)
@@ -12,14 +13,14 @@ analysis = Analysis(
     pathex=[str(root / "backend"), str(root / "distribution/windows")],
     binaries=[],
     datas=[
-        (str(root / "database/catalogos/especialidades.json"), "database/catalogos"),
-        (str(root / "database/catalogos/turnos-2026.json"), "database/catalogos"),
-        (str(root / "database/catalogos/regras_rondas.json"), "database/catalogos"),
-        (str(root / "database/data/funcionario.json"), "database/data"),
+        (str(staged_data / "database/catalogos"), "database/catalogos"),
+        (str(staged_data / "database/data"), "database/data"),
         (str(root / "backend/assets"), "backend/assets"),
         *metadata,
     ],
-    hiddenimports=["main", *collect_submodules("uvicorn"), *collect_submodules("selenium.webdriver.firefox")],
+    hiddenimports=["main", *collect_submodules("uvicorn"),
+                   *collect_submodules("selenium.webdriver.edge"),
+                   *collect_submodules("selenium.webdriver.firefox")],
     hookspath=[],
     runtime_hooks=[],
     excludes=["pytest", "IPython", "matplotlib", "tkinter"],

@@ -7,8 +7,11 @@ from unittest.mock import Mock, patch
 
 from selenium.common.exceptions import ElementClickInterceptedException, WebDriverException
 from selenium.webdriver.common.keys import Keys
+from fastapi import HTTPException
+from api import pcm
 from api.pcm import (
     BmaOrderPlanRequest, BmaPageMonitorRequest, BmaPageSearchRequest,
+    BmaPlanningImportRequest, apply_bma_planning_import,
 )
 from services.BMAService import BMAService, BMAServiceError
 from services.bma_page_monitor import BmaPageMonitor, WOTRACK_URL
@@ -26,6 +29,17 @@ def planned_order(wonum):
 
 
 class BmaPageMonitorTests(unittest.TestCase):
+    def test_apply_planning_import_maps_expired_monitor_to_conflict(self):
+        with patch.object(
+            pcm.page_monitor, "aplicar_importacao_planejamento_bma",
+            side_effect=BMAServiceError("A coleta do BMA não foi encontrada. Faça uma nova leitura."),
+        ):
+            with self.assertRaises(HTTPException) as error:
+                apply_bma_planning_import("plan-id", BmaPlanningImportRequest(monitor_id="expired"))
+
+        self.assertEqual(error.exception.status_code, 409)
+        self.assertIn("nova leitura", error.exception.detail)
+
     def test_click_scrolls_element_into_view_and_retries_interception(self):
         driver = Mock()
         element = Mock()
@@ -182,6 +196,66 @@ class BmaPageMonitorTests(unittest.TestCase):
         self.assertEqual(state["ronda_items"], [])
         self.assertEqual(thread.call_args.kwargs["target"], monitor._run_ronda_sharepoint)
 
+    def test_ronda_reconciliation_starts_monitored_worker(self):
+        monitor = BmaPageMonitor()
+        with patch("services.bma_page_monitor.Thread") as thread:
+            result = monitor.start_ronda_reconciliation()
+
+        state = monitor.get(result["monitor_id"])
+        self.assertEqual(state["mode"], "ronda_reconciliation")
+        self.assertFalse(state["inspection_only"])
+        self.assertEqual(thread.call_args.kwargs["target"], monitor._run_ronda_reconciliation)
+
+    def test_ronda_reconciliation_api_starts_monitor(self):
+        with patch("api.pcm.page_monitor.start_ronda_reconciliation", return_value={"monitor_id": "run-1"}):
+            self.assertEqual(pcm.start_ronda_reconciliation(), {"monitor_id": "run-1"})
+
+    def test_ronda_reconciliation_reads_bma_before_sharepoint_and_reports_matches(self):
+        monitor = BmaPageMonitor()
+        with patch("services.bma_page_monitor.Thread") as thread:
+            result = monitor.start_ronda_reconciliation()
+
+        monitor_id = result["monitor_id"]
+        target = thread.call_args.kwargs["target"]
+        args = thread.call_args.kwargs["args"]
+        events = []
+        driver = Mock()
+        service = Mock(timeout=30, login_timeout=600)
+        service._create_browser.return_value = driver
+        service.coletar_ots_ronda_reconciliacao.side_effect = (
+            lambda _driver, progress=None: events.append("BMA") or [{"wonum": "RES123"}]
+        )
+        item = {"id": 17, "status": "PENDENTE", "ronda": "Analise quimica"}
+        matched = [{
+            "sharepoint_id": 17, "ronda": "Analise quimica", "data": "2026-11-04",
+            "numero_ot": "RES123", "status_sharepoint": "PENDENTE", "status_bma": "CLOSE",
+            "resultado": "vinculo_historico",
+        }]
+
+        def collect_sharepoint(*_args, **_kwargs):
+            events.append("SharePoint")
+            return {"itens": [item], "funcionarios": []}
+
+        with (
+            patch("services.bma_page_monitor.BMAService", return_value=service),
+            patch("services.bma_page_monitor.listar_mao_de_obra", return_value={"profissionais": []}),
+            patch("services.bma_page_monitor.coletar_ots_ronda", side_effect=collect_sharepoint),
+            patch("services.bma_page_monitor.salvar_itens_ronda_sharepoint", return_value=1),
+            patch("services.bma_page_monitor.salvar_funcionarios_ronda", return_value=0),
+            patch("services.bma_page_monitor.reconciliar_ots_ronda", return_value=matched),
+            patch("services.bma_page_monitor.load_ronda_rules", return_value={"rondas": {}}),
+            patch("services.bma_page_monitor.salvar_ots_ronda_conciliadas", return_value=matched) as save_matches,
+        ):
+            target(*args)
+
+        state = monitor.get(monitor_id)
+        self.assertEqual(events, ["BMA", "SharePoint"])
+        self.assertEqual(state["status"], "completed")
+        self.assertEqual(state["ronda_reconciliation_summary"]["vinculos_confirmados"], 1)
+        self.assertEqual(state["ronda_reconciliation"][0]["numero_ot"], "RES123")
+        save_matches.assert_called_once()
+        driver.quit.assert_called_once_with()
+
     def test_ronda_creation_pause_and_resume_updates_monitor_state(self):
         monitor = BmaPageMonitor()
         resume = Event()
@@ -298,7 +372,7 @@ class BmaPageMonitorTests(unittest.TestCase):
         target = thread.call_args.kwargs["target"]
         args = thread.call_args.kwargs["args"]
         driver = Mock(current_url="https://workspace.example/quickrep", title="Quick Report")
-        service = Mock(timeout=30)
+        service = Mock(timeout=30, login_timeout=600)
         service._create_browser.return_value = driver
 
         def create_order(_driver, _order, *, on_number, on_saved, on_completed, on_progress):
@@ -316,6 +390,10 @@ class BmaPageMonitorTests(unittest.TestCase):
             patch("services.bma_page_monitor.registrar_ot_ronda_criada") as save_number,
             patch("services.bma_page_monitor.registrar_historico_ot") as history,
             patch("services.bma_page_monitor.falhar_criacao_ronda") as mark_failed,
+            patch("services.bma_page_monitor.abrir_sharepoint_autenticado") as open_sharepoint,
+            patch("services.bma_page_monitor.salvar_ots_ronda_conciliadas", return_value=[{
+                "sharepoint_id": 71, "atualizacao_sharepoint": "atualizada",
+            }]) as sync_sharepoint,
         ):
             target(*args)
 
@@ -323,6 +401,7 @@ class BmaPageMonitorTests(unittest.TestCase):
         self.assertEqual(state["status"], "completed")
         self.assertEqual(state["current_wonum"], "RES1234567")
         self.assertEqual(state["ronda_ots_criadas"][0]["numero_ot"], "RES1234567")
+        self.assertIn("1 linha(s) atualizada(s)", state["message"])
         create.assert_called_once()
         self.assertEqual(create.call_args.args, (driver, order))
         self.assertEqual(set(create.call_args.kwargs), {"on_number", "on_saved", "on_completed", "on_progress"})
@@ -331,7 +410,60 @@ class BmaPageMonitorTests(unittest.TestCase):
         save_number.assert_called_once_with([71], "RES1234567")
         history.assert_called_once()
         mark_failed.assert_not_called()
+        open_sharepoint.assert_called_once()
+        self.assertEqual(open_sharepoint.call_args.args[:2], (driver, 600))
+        self.assertEqual(sync_sharepoint.call_args.args[1], [{
+            "sharepoint_id": 71, "numero_ot": "RES1234567",
+            "resultado": "vinculo_direto", "status_bma": "COMP",
+        }])
         driver.quit.assert_called_once_with()
+
+    def test_ronda_creation_syncs_saved_numbers_after_failure_and_reports_sharepoint_error(self):
+        monitor = BmaPageMonitor()
+        order = {"sharepoint_ids": [71], "ronda": "Análise química"}
+        prepared = {"orders": [order], "waiting": []}
+        with (
+            patch("services.bma_page_monitor.listar_itens_ronda_para_criacao", return_value=[{"id": 71}]),
+            patch("services.bma_page_monitor.prepare_ronda_orders", return_value=prepared),
+            patch("services.bma_page_monitor.iniciar_criacao_ronda"),
+            patch("services.bma_page_monitor.Thread") as thread,
+        ):
+            monitor_id = monitor.start_ronda_creation()["monitor_id"]
+
+        target = thread.call_args.kwargs["target"]
+        args = thread.call_args.kwargs["args"]
+        driver = Mock(current_url="https://workspace.example/quickrep", title="Quick Report", window_handles=[])
+        sharepoint_driver = Mock(window_handles=["sharepoint-window"])
+        service = Mock(timeout=30, login_timeout=600)
+        service._create_browser.side_effect = [driver, sharepoint_driver]
+
+        def fail_after_save(_driver, _order, *, on_number, on_saved, on_completed, on_progress):
+            on_number("RES1234567")
+            on_saved("RES1234567")
+            raise RuntimeError("Falha no Maximo após salvar a OT")
+
+        with (
+            patch("services.bma_page_monitor.BMAService", return_value=service),
+            patch("services.bma_page_monitor.create_ronda_work_order", side_effect=fail_after_save),
+            patch("services.bma_page_monitor.registrar_numero_ot_ronda"),
+            patch("services.bma_page_monitor.marcar_ot_ronda_salva"),
+            patch("services.bma_page_monitor.falhar_criacao_ronda"),
+            patch("services.bma_page_monitor.abrir_sharepoint_autenticado") as open_sharepoint,
+            patch("services.bma_page_monitor.salvar_ots_ronda_conciliadas", side_effect=RuntimeError("HTTP 403")) as sync_sharepoint,
+        ):
+            target(*args)
+
+        state = monitor.get(monitor_id)
+        self.assertEqual(state["status"], "failed")
+        self.assertIn("Falha no Maximo após salvar a OT", state["message"])
+        self.assertIn("SharePoint não atualizado: HTTP 403", state["message"])
+        self.assertEqual(open_sharepoint.call_args.args[:2], (sharepoint_driver, 600))
+        self.assertEqual(sync_sharepoint.call_args.args[1], [{
+            "sharepoint_id": 71, "numero_ot": "RES1234567",
+            "resultado": "vinculo_direto", "status_bma": "",
+        }])
+        driver.quit.assert_called_once_with()
+        sharepoint_driver.quit.assert_called_once_with()
 
     def test_ronda_creation_failure_keeps_browser_until_explicit_stop(self):
         monitor = BmaPageMonitor()
@@ -360,7 +492,7 @@ class BmaPageMonitorTests(unittest.TestCase):
 
         state = monitor.get(monitor_id)
         self.assertEqual(state["status"], "failed")
-        self.assertIn("Firefox ficará aberto", state["message"])
+        self.assertIn("Microsoft Edge ficará aberto", state["message"])
         driver.quit.assert_not_called()
         self.assertIs(monitor._sessions[monitor_id]["driver"], driver)
         self.assertTrue(monitor._browser_lock.locked())
@@ -370,7 +502,60 @@ class BmaPageMonitorTests(unittest.TestCase):
         driver.quit.assert_called_once_with()
         self.assertFalse(monitor._browser_lock.locked())
 
-    def test_ronda_creation_failure_releases_lock_when_firefox_window_is_gone(self):
+    def test_ronda_creation_reuses_open_browser_after_failure(self):
+        monitor = BmaPageMonitor()
+        order = {"sharepoint_ids": [71], "ronda": "Análise química"}
+        prepared = {"orders": [order], "waiting": []}
+        driver = Mock(
+            current_url="https://workspace.example/quickrep",
+            title="Quick Report",
+            window_handles=["window-1"],
+        )
+        service = Mock(timeout=30)
+
+        with (
+            patch("services.bma_page_monitor.listar_itens_ronda_para_criacao", return_value=[{"id": 71}]),
+            patch("services.bma_page_monitor.prepare_ronda_orders", return_value=prepared),
+            patch("services.bma_page_monitor.iniciar_criacao_ronda"),
+            patch("services.bma_page_monitor.Thread") as thread,
+            patch("services.bma_page_monitor.BMAService", return_value=service),
+            patch(
+                "services.bma_page_monitor.create_ronda_work_order",
+                side_effect=[RuntimeError("Falha antes do número"), "RES1234568"],
+            ),
+            patch("services.bma_page_monitor.falhar_criacao_ronda"),
+            patch("services.bma_page_monitor.registrar_historico_ot"),
+        ):
+            first_monitor_id = monitor.start_ronda_creation()["monitor_id"]
+            first_target = thread.call_args.kwargs["target"]
+            first_args = thread.call_args.kwargs["args"]
+            service._create_browser.return_value = driver
+            first_target(*first_args)
+
+            self.assertTrue(monitor._browser_lock.locked())
+            self.assertEqual(monitor.get(first_monitor_id)["status"], "failed")
+            thread.reset_mock()
+            service._create_browser.reset_mock()
+            service._wait_for_quick_report.reset_mock()
+
+            second_monitor_id = monitor.start_ronda_creation()["monitor_id"]
+            second_target = thread.call_args.kwargs["target"]
+            second_args = thread.call_args.kwargs["args"]
+            self.assertEqual(monitor.get(first_monitor_id)["status"], "reused")
+            self.assertIsNone(monitor._sessions[first_monitor_id]["driver"])
+            self.assertIs(monitor._sessions[second_monitor_id]["driver"], driver)
+            self.assertTrue(monitor.get(second_monitor_id)["browser_reused"])
+
+            second_target(*second_args)
+
+        service._create_browser.assert_not_called()
+        service._wait_for_quick_report.assert_called_once()
+        self.assertIs(service._wait_for_quick_report.call_args.args[0], driver)
+        self.assertEqual(monitor.get(second_monitor_id)["status"], "completed")
+        self.assertFalse(monitor._browser_lock.locked())
+        driver.quit.assert_called_once_with()
+
+    def test_ronda_creation_failure_releases_lock_when_edge_window_is_gone(self):
         monitor = BmaPageMonitor()
         order = {"sharepoint_ids": [71], "ronda": "Análise química"}
         prepared = {"orders": [order], "waiting": []}
@@ -390,14 +575,14 @@ class BmaPageMonitorTests(unittest.TestCase):
 
         with (
             patch("services.bma_page_monitor.BMAService", return_value=service),
-            patch("services.bma_page_monitor.create_ronda_work_order", side_effect=RuntimeError("Firefox fechou")),
+            patch("services.bma_page_monitor.create_ronda_work_order", side_effect=RuntimeError("Edge fechou")),
             patch("services.bma_page_monitor.falhar_criacao_ronda"),
         ):
             target(*args)
 
         state = monitor.get(monitor_id)
         self.assertEqual(state["status"], "failed")
-        self.assertNotIn("Firefox ficará aberto", state["message"])
+        self.assertNotIn("Microsoft Edge ficará aberto", state["message"])
         driver.quit.assert_called_once_with()
         self.assertIsNone(monitor._sessions[monitor_id]["driver"])
         self.assertFalse(monitor._browser_lock.locked())
@@ -554,31 +739,23 @@ class BmaPageMonitorTests(unittest.TestCase):
 
     def test_browser_cache_cleanup_preserves_authentication_and_removes_history(self):
         with tempfile.TemporaryDirectory() as local_app_data:
-            profile = Path(local_app_data) / "BMA_Automacao" / "FirefoxProfile"
-            for directory in ("cache2", "startupCache", "thumbnails", "storage", "sessionstore-backups"):
-                (profile / directory).mkdir(parents=True)
-            for filename in (
-                "places.sqlite", "places.sqlite-shm", "places.sqlite-wal",
-                "cookies.sqlite", "cookies.sqlite-shm", "cookies.sqlite-wal",
-                "storage.sqlite", "webappsstore.sqlite", "formhistory.sqlite",
-                "sessionstore.jsonlz4",
-            ):
-                (profile / filename).touch()
+            profile = Path(local_app_data) / "BMA_Automacao" / "EdgeProfile"
+            default_profile = profile / "Default"
+            for directory in ("Cache", "Code Cache", "GPUCache", "Service Worker/CacheStorage", "Service Worker/ScriptCache"):
+                (default_profile / directory).mkdir(parents=True)
+            (profile / "authenticated.marker").touch()
+            for filename in ("History", "History-journal", "Cookies"):
+                (default_profile / filename).touch()
 
-            with patch.dict(os.environ, {"LOCALAPPDATA": local_app_data}):
+            with patch.dict(os.environ, {"LOCALAPPDATA": local_app_data, "BMA_BROWSER": "edge"}):
                 BMAService().clear_browser_cache_and_history()
 
-            for directory in ("cache2", "startupCache", "thumbnails", "sessionstore-backups"):
-                self.assertFalse((profile / directory).exists())
-            self.assertTrue((profile / "storage").exists())
-            self.assertFalse((profile / "places.sqlite").exists())
-            self.assertTrue((profile / "cookies.sqlite").exists())
-            self.assertTrue((profile / "cookies.sqlite-shm").exists())
-            self.assertTrue((profile / "cookies.sqlite-wal").exists())
-            self.assertTrue((profile / "storage.sqlite").exists())
-            self.assertTrue((profile / "webappsstore.sqlite").exists())
-            self.assertFalse((profile / "formhistory.sqlite").exists())
-            self.assertFalse((profile / "sessionstore.jsonlz4").exists())
+            for directory in ("Cache", "Code Cache", "GPUCache", "Service Worker/CacheStorage", "Service Worker/ScriptCache"):
+                self.assertFalse((default_profile / directory).exists())
+            self.assertTrue((profile / "authenticated.marker").exists())
+            self.assertTrue((default_profile / "Cookies").exists())
+            for filename in ("History", "History-journal"):
+                self.assertFalse((default_profile / filename).exists())
 
     def test_monitor_can_start_and_stop_without_exposing_field_values(self):
         monitor = BmaPageMonitor()
@@ -606,6 +783,75 @@ class BmaPageMonitorTests(unittest.TestCase):
         self.assertEqual(monitor.get(result["monitor_id"])["selected_wonums"], [
             "RES6780264", "RES67802192",
         ])
+
+    def test_fill_general_dates_saves_finish_first_and_accepts_recalculated_finish(self):
+        monitor = BmaPageMonitor()
+        driver = Mock()
+        fields = {"Início planejado": object(), "Final planejado": object()}
+        values = {}
+        written_labels = []
+
+        def replace_input(field, value):
+            label = next(label for label, candidate in fields.items() if candidate is field)
+            values[field] = value
+            written_labels.append(label)
+
+        def save_current_order(_driver):
+            values[fields["Final planejado"]] = "03/11/2026 01:01"
+
+        def wait_until(_monitor_id, predicate, _message):
+            self.assertTrue(predicate())
+
+        with (
+            patch.object(monitor, "_switch_to_manage_frame"),
+            patch.object(monitor, "_click_tab"),
+            patch.object(monitor, "_find_labeled_input", side_effect=lambda _driver, label: fields[label]),
+            patch.object(monitor, "_replace_input", side_effect=replace_input),
+            patch.object(monitor, "_save_current_order", side_effect=save_current_order),
+            patch.object(monitor, "_input_value", side_effect=lambda field: values.get(field, "")),
+            patch.object(monitor, "_wait_until", side_effect=wait_until),
+        ):
+            monitor._fill_general_dates("monitor", driver, {
+                "wonum": "RES1",
+                "planned_start": "2026-11-03T00:01:00",
+                "planned_finish": "2026-11-03T23:59:00",
+            })
+
+        self.assertEqual(written_labels, ["Final planejado", "Início planejado"])
+
+    def test_verify_saved_order_accepts_recalculated_finish(self):
+        monitor = BmaPageMonitor()
+        driver = Mock()
+        values = {
+            "Status da OT": "PREPARED",
+            "Início planejado": "03/11/2026 00:01",
+            "Final planejado": "03/11/2026 01:01",
+            "labor": "E1",
+            "assignment_start": "03/11/2026 00:01",
+            "hours": "1:00",
+        }
+        columns = {"mao de obra": 0, "inicio planejado": 1, "horas": 2}
+        rows = [(None, ["labor", "assignment_start", "hours"])]
+        order = {
+            "wonum": "RES1",
+            "planned_start": "2026-11-03T00:01:00",
+            "planned_finish": "2026-11-03T23:59:00",
+            "assignments": [{"laborcode": "E1", "dia": "2026-11-03", "horas": 1}],
+        }
+
+        def wait_until(_monitor_id, predicate, _message):
+            self.assertTrue(predicate())
+
+        with (
+            patch.object(monitor, "_switch_to_manage_frame"),
+            patch.object(monitor, "_click_tab"),
+            patch.object(monitor, "_find_labeled_input", side_effect=lambda _driver, label: label),
+            patch.object(monitor, "_input_value", side_effect=lambda field: values[field]),
+            patch.object(monitor, "_find_assignment_grid", return_value=(None, columns, rows)),
+            patch.object(monitor, "_assignment_input", side_effect=lambda cells, column: cells[column]),
+            patch.object(monitor, "_wait_until", side_effect=wait_until),
+        ):
+            monitor._verify_saved_order("monitor", driver, order)
 
     def test_queue_verifies_each_order_before_opening_the_next(self):
         monitor = BmaPageMonitor()

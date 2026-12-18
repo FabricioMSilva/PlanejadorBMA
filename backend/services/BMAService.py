@@ -1,4 +1,4 @@
-"""Coleta ordens do Maximo usando a sessão autenticada do Firefox."""
+"""Coleta ordens do Maximo usando a sessão autenticada do navegador corporativo."""
 
 import json
 import os
@@ -17,6 +17,7 @@ from selenium.common.exceptions import TimeoutException, WebDriverException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.firefox.service import Service
+from selenium.webdriver.edge.service import Service as EdgeService
 from selenium.webdriver.support.ui import Select, WebDriverWait
 
 
@@ -28,7 +29,7 @@ BMA_QUICK_REPORT_URL = (
     "https://workspace-ui.manage.rbmanca4.rosa-maximo-prod.aws.michelin.com/"
     "maximo/oslc/graphite/manage-shell/index.html?event=loadapp&value=quickrep#/main"
 )
-BMA_LOGIN_EMAIL = "fabricio.silva@michelin.com"
+BMA_LOGIN_EMAIL = os.getenv("BMA_LOGIN_EMAIL", "").strip()
 PAGE_SIZE = 1000
 MAX_PAGES = 1000
 
@@ -62,7 +63,7 @@ OT_FIELDS = (
     "targstartdate,targcompdate,worktype,maintenanceshop,origin,"
     "sneconstraint,fnlconstraint,pmduedate,pmnextduedate,pmnum,jpnum,route,crew,"
     "parent,haschildren,estintlabhrs,estoutlabhrs,interruptible,woclass,historyflag,istask,"
-    "wplabor{wplaborid,craft,orgid,quantity,laborhrs,skilllevel}"
+    "wplabor{wplaborid,laborcode,personid,craft,orgid,quantity,laborhrs,skilllevel}"
 )
 ProgressCallback = Callable[[str, str, int | None, int | None], None]
 LABOR_FIELDS = (
@@ -100,6 +101,26 @@ class _InstalledFirefox(webdriver.Firefox):
                 self._owns_profile = False
                 if _InstalledFirefox.active is self:
                     _InstalledFirefox.active = None
+                _installed_profile_lock.release()
+
+
+class _InstalledEdge(webdriver.Edge):
+    active = None
+
+    def __init__(self, **kwargs):
+        self._owns_profile = False
+        super().__init__(**kwargs)
+        self._owns_profile = True
+        _InstalledEdge.active = self
+
+    def quit(self):
+        try:
+            super().quit()
+        finally:
+            if self._owns_profile:
+                self._owns_profile = False
+                if _InstalledEdge.active is self:
+                    _InstalledEdge.active = None
                 _installed_profile_lock.release()
 
 
@@ -142,6 +163,48 @@ class BMAService:
         )
         return records
 
+    def coletar_ots_ronda_reconciliacao(self, driver, progress=None) -> list[dict[str, Any]]:
+        records: list[dict[str, Any]] = []
+        next_url = self._ronda_reconciliation_query_url()
+        origin = urlsplit(self.wotrack_url)
+        visited_urls: set[str] = set()
+
+        for page_number in range(1, MAX_PAGES + 1):
+            if next_url in visited_urls:
+                raise BMAServiceError("O BMA retornou um ciclo na consulta das OTs de Ronda.")
+            visited_urls.add(next_url)
+            self._report(
+                progress, "ronda_bma",
+                f"Consultando página {page_number} do histórico de OTs de Ronda.",
+                page=page_number, orders=len(records),
+            )
+            payload = self._fetch_payload(driver, next_url, progress)
+            members = payload.get("member")
+            if not isinstance(members, list):
+                raise BMAServiceError("Resposta OSLC inválida na consulta das OTs de Ronda.")
+
+            for record in members:
+                if not isinstance(record, dict) or not self._matches_ronda_reconciliation_scope(record):
+                    continue
+                self._complete_planned_labor(driver, record, progress)
+                records.append(record)
+
+            response_info = payload.get("responseInfo")
+            response_info = response_info if isinstance(response_info, dict) else {}
+            next_page = response_info.get("nextPage") or payload.get("nextPage")
+            if isinstance(next_page, dict):
+                next_page = next_page.get("href")
+            if not next_page:
+                if len(members) >= PAGE_SIZE:
+                    raise BMAServiceError(
+                        "O BMA retornou uma página cheia sem link de continuação; "
+                        "a conciliação foi interrompida para evitar resultados incompletos."
+                    )
+                return records
+            next_url = self._normalize_next_page(next_url, str(next_page), origin)
+
+        raise BMAServiceError("A paginação do histórico de OTs de Ronda excedeu o limite de segurança.")
+
     def atualizar_mao_de_obra(self, verificar_nf: bool, progress: ProgressCallback | None = None):
         from .nf_workforce import coletar_ativos
 
@@ -149,7 +212,7 @@ class BMAService:
         try:
             driver.set_page_load_timeout(self.timeout)
             driver.set_script_timeout(self.timeout)
-            self._report(progress, "autenticacao", "Atualizando mão de obra. Conclua o login/MFA no Firefox.")
+            self._report(progress, "autenticacao", "Atualizando mão de obra. Conclua o login/MFA no Microsoft Edge.")
             driver.get(self.wotrack_url)
             self._wait_for_work_tracking(driver, progress)
             labor = self._collect_labor(driver, progress)
@@ -353,9 +416,6 @@ class BMAService:
             and value("status") in EXCLUDED_STATUSES
             and value("maintenanceshop") in {sector.upper() for sector in setores}
             and value("siteid") in {"", "RES"}
-            and value("historyflag") not in {"1", "TRUE", "Y"}
-            and value("istask") not in {"1", "TRUE", "Y"}
-            and value("woclass") in {"", "WORKORDER", "ACTIVITY"}
         )
 
     def _collect_labor(
@@ -497,11 +557,101 @@ class BMAService:
             link = info.get("nextPage") or payload.get("nextPage")
         raise BMAServiceError("Paginação de mão de obra planejada excedeu o limite de segurança.")
 
-    def _create_browser(self, *, page_load_strategy: str = "normal", headless: bool = False):
+    @staticmethod
+    def _selected_browser() -> str:
+        browser = os.getenv("BMA_BROWSER", "edge").strip().casefold()
+        if browser not in {"edge", "firefox"}:
+            raise BMAConfigurationError("BMA_BROWSER deve ser 'edge' ou 'firefox'.")
+        return browser
+
+    @staticmethod
+    def _edge_browser_profile_dir() -> Path:
+        configured = os.getenv("BMA_EDGE_PROFILE", "").strip()
+        if configured:
+            return Path(configured).resolve()
+        local_app_data = Path(os.getenv("LOCALAPPDATA", Path.home()))
+        return local_app_data / "BMA_Automacao" / "EdgeProfile"
+
+    @staticmethod
+    def _find_edge_binary() -> str:
+        candidates = (
+            Path(os.getenv("PROGRAMFILES(X86)", "C:/Program Files (x86)"))
+            / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+            Path(os.getenv("PROGRAMFILES", "C:/Program Files"))
+            / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+            Path(os.getenv("LOCALAPPDATA", Path.home()))
+            / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+        )
+        binary = next((candidate for candidate in candidates if candidate.is_file()), None)
+        return str(binary) if binary else (shutil.which("msedge") or "")
+
+    def _create_browser(
+        self, *, page_load_strategy: str = "normal", headless: bool = False,
+        allow_interactive_auth: bool = True,
+    ):
         installed = os.getenv("BMA_DESKTOP") == "1"
+        if self._selected_browser() == "edge":
+            profile_dir = self._edge_browser_profile_dir()
+            profile_dir.mkdir(parents=True, exist_ok=True)
+            if allow_interactive_auth and not (profile_dir / "authenticated.marker").exists():
+                headless = False
+            options = webdriver.EdgeOptions()
+            options.page_load_strategy = page_load_strategy
+            if headless:
+                options.add_argument("--headless=new")
+            options.add_argument("--window-size=1400,900")
+            options.add_argument(f"--user-data-dir={profile_dir}")
+            edge_binary = os.getenv("BMA_EDGE_BINARY", "").strip() or self._find_edge_binary()
+            if not edge_binary or not Path(edge_binary).is_file():
+                raise BMAConfigurationError("Microsoft Edge não foi encontrado neste computador.")
+            options.binary_location = edge_binary
+            auth_hosts = (
+                "michelingroup.sharepoint.com,login-fed.michelin.com,"
+                "workspace.manage.rbmanca4.rosa-maximo-prod.aws.michelin.com,"
+                "workspace-ui.manage.rbmanca4.rosa-maximo-prod.aws.michelin.com"
+            )
+            options.add_argument(f"--auth-server-allowlist={auth_hosts}")
+            options.add_argument(f"--auth-negotiate-delegate-allowlist={auth_hosts}")
+            try:
+                if installed:
+                    driver_binary = Path(os.getenv("BMA_EDGEDRIVER", ""))
+                    if not driver_binary.is_file():
+                        raise BMAConfigurationError(
+                            "EdgeDriver do pacote não encontrado. Reinstale o aplicativo atualizado."
+                        )
+                    if not _installed_profile_lock.acquire(blocking=False):
+                        previous = _InstalledEdge.active
+                        if previous:
+                            try:
+                                alive = bool(previous.window_handles)
+                            except WebDriverException:
+                                alive = False
+                            if not alive:
+                                try:
+                                    previous.quit()
+                                except WebDriverException:
+                                    pass
+                        if not _installed_profile_lock.acquire(blocking=False):
+                            raise BMAServiceError(
+                                "Outra operação está usando o Microsoft Edge. Aguarde antes de continuar."
+                            )
+                    try:
+                        service = EdgeService(executable_path=str(driver_binary), log_output=os.devnull)
+                        service.creation_flags = subprocess.CREATE_NO_WINDOW
+                        return _InstalledEdge(options=options, service=service)
+                    except BaseException:
+                        _installed_profile_lock.release()
+                        raise
+                return webdriver.Edge(options=options)
+            except WebDriverException as exc:
+                raise BMAConfigurationError(
+                    "Não foi possível iniciar o Microsoft Edge. Verifique se o Edge está instalado "
+                    "e se o Selenium Manager pode localizar o EdgeDriver."
+                ) from exc
+
         profile_dir = self._browser_profile_dir()
         profile_dir.mkdir(parents=True, exist_ok=True)
-        if installed and not (profile_dir / "authenticated.marker").exists():
+        if installed and allow_interactive_auth and not (profile_dir / "authenticated.marker").exists():
             headless = False
         options = webdriver.FirefoxOptions()
         options.page_load_strategy = page_load_strategy
@@ -577,6 +727,8 @@ class BMAService:
 
     @staticmethod
     def _browser_profile_dir() -> Path:
+        if BMAService._selected_browser() == "edge":
+            return BMAService._edge_browser_profile_dir()
         configured = os.getenv("BMA_FIREFOX_PROFILE", "").strip()
         if configured:
             return Path(configured).resolve()
@@ -584,6 +736,15 @@ class BMAService:
         return local_app_data / "BMA_Automacao" / "FirefoxProfile"
 
     def clear_browser_cache_and_history(self) -> None:
+        if self._selected_browser() == "edge":
+            profile_dir = self._edge_browser_profile_dir() / "Default"
+            for directory in (
+                "Cache", "Code Cache", "GPUCache", "Service Worker/CacheStorage", "Service Worker/ScriptCache",
+            ):
+                shutil.rmtree(profile_dir / directory, ignore_errors=True)
+            for filename in ("History", "History-journal", "History-shm", "History-wal"):
+                (profile_dir / filename).unlink(missing_ok=True)
+            return
         profile_dir = self._browser_profile_dir()
         for directory in ("cache2", "startupCache", "thumbnails", "sessionstore-backups"):
             shutil.rmtree(profile_dir / directory, ignore_errors=True)
@@ -688,7 +849,7 @@ class BMAService:
             return False
 
         try:
-            self._report(progress, "navegando", "Abrindo o Relatório Rápido no Firefox.")
+            self._report(progress, "navegando", "Abrindo o Relatório Rápido no Microsoft Edge.")
             try:
                 driver.get(BMA_QUICK_REPORT_URL)
             except TimeoutException:
@@ -699,7 +860,7 @@ class BMAService:
             self._report(progress, "quick_report", "Relatório Rápido pronto para criar uma OT.")
         except TimeoutException as exc:
             raise BMAServiceError(
-                "O Quick Report não ficou pronto. Confirme se o Firefox está na aplicação Relatório Rápido e conclua qualquer etapa SSO/MFA."
+                "O Quick Report não ficou pronto. Confirme se o Microsoft Edge está na aplicação Relatório Rápido e conclua qualquer etapa SSO/MFA."
             ) from exc
 
     @classmethod
@@ -781,6 +942,38 @@ class BMAService:
         button.click()
         return True
 
+    def _accept_stay_signed_in(self, driver) -> bool:
+        driver.switch_to.default_content()
+        prompt = self._find_matching_in_frames(
+            driver,
+            By.XPATH,
+            "//*[self::h1 or self::h2 or @role='heading' or @id='kmsiTitle']",
+            lambda element: any(
+                text in " ".join((element.text or "").split()).casefold()
+                for text in ("continuar conectado", "stay signed in")
+            ),
+        )
+        if prompt is None:
+            return False
+
+        driver.switch_to.default_content()
+        yes_button = self._find_matching_in_frames(
+            driver,
+            By.XPATH,
+            "//*[self::button or @role='button' or (self::input and @type='submit')]",
+            lambda element: " ".join((
+                element.text or "",
+                element.get_attribute("aria-label") or "",
+                element.get_attribute("value") or "",
+            )).strip().casefold() in {"sim", "yes"},
+        )
+        if yes_button is None:
+            raise BMAServiceError(
+                "A tela 'Continuar conectado?' apareceu, mas o botão Sim/Yes não foi encontrado."
+            )
+        yes_button.click()
+        return True
+
     @classmethod
     def _find_login_button(cls, driver):
         driver.switch_to.default_content()
@@ -840,6 +1033,36 @@ class BMAService:
             "oslc.where": f"{sector_filter} and {status_filter}",
         })
         return f"/maximo/oslc/os/mxwo?{query}"
+
+    @staticmethod
+    def _ronda_reconciliation_query_url() -> str:
+        where = (
+            'siteid="RES" and maintenanceshop="RES-TC-NF" and worktype="T" '
+            'and istask=0 and status!="CAN" and status!="HISTEDIT"'
+        )
+        query = urlencode({
+            "lean": "1", "oslc.pageSize": str(PAGE_SIZE), "oslc.paging": "true",
+            "oslc.select": OT_FIELDS, "oslc.where": where,
+        })
+        return f"/maximo/oslc/os/mxwo?{query}"
+
+    @staticmethod
+    def _matches_ronda_reconciliation_scope(record: dict[str, Any]) -> bool:
+        def value(key: str) -> str:
+            current = record.get(key, "")
+            if isinstance(current, dict):
+                current = current.get("value", current.get("_value", ""))
+            return str(current or "").strip().upper()
+
+        description = value("description")
+        return (
+            value("siteid") == "RES"
+            and value("maintenanceshop") == "RES-TC-NF"
+            and value("worktype") == "T"
+            and value("status") not in {"CAN", "HISTEDIT"}
+            and value("istask") not in {"1", "TRUE", "Y"}
+            and re.match(r"^SITE\s*-\s*NFE\b", description) is not None
+        )
 
     @staticmethod
     def _terminal_status_query_url(setores: list[str], wonums: list[str]) -> str:

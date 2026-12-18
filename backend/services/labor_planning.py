@@ -75,6 +75,7 @@ class PlanejamentoEquipe(BaseModel):
     fim: date
     executantes: list[ExecutantePlanejado]
     planejador: str = Field(default="", max_length=120)
+    permitir_qualquer_usuario_bma: bool = False
 
     @model_validator(mode="after")
     def validar_periodo(self):
@@ -117,8 +118,6 @@ def calcular_equipe(plan: PlanejamentoEquipe, labor: dict) -> dict:
     sectors = {sector.upper() for sector in plan.setores}
     people = {
         (p["orgid"], p["matricula"]): p for p in labor["profissionais"]
-        if p.get("setor", "").upper() in sectors or p.get("local_trabalho", "").upper() == "NFE"
-        or ("RES-TC-NF" in sectors and labor.get("verificacao_nf", {}).get("verificada") and p.get("nf_ativo") is True)
     }
     summary: dict[tuple[str, str], dict] = {}
     details = []
@@ -126,7 +125,7 @@ def calcular_equipe(plan: PlanejamentoEquipe, labor: dict) -> dict:
         person = people.get((member.orgid, member.matricula))
         if person is None:
             raise ValueError(
-                f"Executante {member.matricula} não consta no cadastro ativo dos setores selecionados."
+                f"Executante {member.matricula} não consta no cadastro ativo do efetivo BMA."
             )
         craft = next((c for c in person["especialidades"] if c["codigo"] == member.funcao), None)
         if craft is None:

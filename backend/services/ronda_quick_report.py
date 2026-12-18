@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unicodedata
+from datetime import datetime
 from typing import Any
 
 from selenium.common.exceptions import (
@@ -101,7 +102,11 @@ def _value(driver, label: str, index: int = 0) -> str:
 
 
 def _value_matches(driver, label: str, expected: str, index: int = 0) -> bool:
-    actual = _value(driver, label, index)
+    return _value_matches_actual(label, expected, _value(driver, label, index))
+
+
+def _value_matches_actual(label: str, expected: str, actual: str) -> bool:
+    actual = str(actual or "").strip()
     if actual == expected.strip():
         return True
     if _normalize(label) != "equipamento":
@@ -218,15 +223,22 @@ def _fill(driver, label: str, value: str, index: int = 0, *, skip_if_matches: bo
                 control,
                 str(value),
             )
-            WebDriverWait(driver, 10, poll_frequency=0.25).until(
-                lambda browser: maximo_ui_loaded(browser) and _value_matches(browser, label, value, index)
-            )
+            def value_confirmed(browser):
+                if not maximo_ui_loaded(browser):
+                    return False
+                try:
+                    actual = control.get_attribute("value") or ""
+                except StaleElementReferenceException:
+                    return _value_matches(browser, label, value, index)
+                return _value_matches_actual(label, value, actual)
+
+            WebDriverWait(driver, 10, poll_frequency=0.1).until(value_confirmed)
             return
+        except TimeoutException as exc:
+            raise BMAServiceError(f"O valor do campo {label} não foi confirmado pelo Maximo.") from exc
         except (ElementClickInterceptedException, StaleElementReferenceException, WebDriverException) as exc:
             if attempt == 2:
                 raise BMAServiceError(f"O Maximo não aceitou a atualização direta do campo {label}.") from exc
-        except TimeoutException as exc:
-            raise BMAServiceError(f"O valor do campo {label} não foi confirmado pelo Maximo.") from exc
 
 
 def _confirm_work_type_change(driver, timeout: int = 5) -> None:
@@ -349,12 +361,13 @@ def _set_long_description(driver, text: str) -> None:
         if ok_button is None:
             raise BMAServiceError("Botão OK do modal de descrição longa não encontrado.")
         ok_button.click()
-        WebDriverWait(driver, 10, poll_frequency=0.25).until(
-            lambda browser: _find(
-                browser, By.CSS_SELECTOR, "[role='dialog'],.dijitDialog",
-                lambda item: item.is_displayed() and "descricao longa" in _normalize(item.text or ""),
-            ) is None
-        )
+        def dialog_closed(_browser):
+            try:
+                return not dialog.is_displayed()
+            except StaleElementReferenceException:
+                return True
+
+        WebDriverWait(driver, 2, poll_frequency=0.1).until(dialog_closed)
     except TimeoutException as exc:
         raise BMAServiceError("O modal Descrição Longa do título não ficou pronto ou não fechou.") from exc
     except WebDriverException as exc:
@@ -473,14 +486,23 @@ def _add_labor_row(driver, index: int) -> None:
 
 
 def _complete_workflow(driver, timeout: int = 90) -> None:
-    try:
-        button = WebDriverWait(driver, 20, poll_frequency=0.25).until(
-            lambda browser: _find(
-                browser, By.CSS_SELECTOR, "a[title='Rotear Workflow']",
-                lambda element: element.is_displayed() and element.is_enabled(),
-            )
+    def workflow_button_ready(browser):
+        if _loading_overlay(browser) is not None:
+            return False
+        return _find(
+            browser, By.CSS_SELECTOR, "a[title='Rotear Workflow']",
+            lambda element: element.is_displayed() and element.is_enabled(),
         )
-        button.click()
+
+    try:
+        for attempt in range(2):
+            button = WebDriverWait(driver, timeout, poll_frequency=0.1).until(workflow_button_ready)
+            try:
+                button.click()
+                break
+            except (ElementClickInterceptedException, StaleElementReferenceException):
+                if attempt == 1:
+                    raise
         WebDriverWait(driver, timeout, poll_frequency=0.25).until(
             lambda browser: _find(browser, By.CSS_SELECTOR, "#inputwf-hb", lambda item: item.is_displayed())
         )
@@ -530,7 +552,10 @@ def fill_ronda_quick_report_fields(
         if on_progress:
             on_progress(message)
 
-    title = f"SITE-NFE-{order['ronda']}"
+    sharepoint_ids = ", ".join(str(item_id) for item_id in order["sharepoint_ids"])
+    round_name = " ".join(str(order["ronda"]).split()).upper()
+    execution_date = datetime.strptime(order["start_date"], "%d/%m/%Y").strftime("%d/%m/%y")
+    title = f"SITE - NFE - Nº {sharepoint_ids} - {round_name} - {execution_date}"
     equipment = str(order["equipment"])
     location = str(order.get("location") or "OFICINA-NFE")
     work_type = "T"

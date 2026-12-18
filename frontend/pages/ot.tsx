@@ -1,17 +1,24 @@
 import Head from "next/head";
 import { useEffect, useState } from "react";
-import { CheckCircle2, ClipboardPlus, FileSpreadsheet, LoaderCircle, RefreshCw, ShieldAlert, X } from "lucide-react";
+import { CheckCircle2, ClipboardPlus, LoaderCircle, RefreshCw, ShieldAlert, X } from "lucide-react";
 import Header from "@/components/Header";
 import RondaDashboardCharts from "@/components/RondaDashboardCharts";
 import { getDashboard } from "@/services/api";
 import {
-  getBmaPageMonitor, getRondaDashboard, startRondaCreation, startRondaExcelExport,
-  pauseRondaCreation, resumeRondaCreation, startRondaSharePointCollection, stopBmaPageMonitor,
+  getBmaPageMonitor, getLatestRondaCreation, getRondaDashboard, startRondaCreation, startRondaReconciliation,
+  pauseRondaCreation, resumeRondaCreation, stopBmaPageMonitor,
   type BmaPageMonitor, type RondaDashboard,
 } from "@/services/pcm";
 
 const MONITOR_STORAGE_KEY = "pcm:ronda-monitor";
 const MONITOR_MODE_STORAGE_KEY = "pcm:ronda-monitor-mode";
+
+function canRestoreRondaMonitor(monitor: BmaPageMonitor | null): monitor is BmaPageMonitor {
+  return !!monitor && monitor.mode === "ronda_creation" && (
+    ["starting", "monitoring", "pausing", "paused", "stopping"].includes(monitor.status)
+    || (monitor.status === "failed" && monitor.message.includes("O Microsoft Edge ficará aberto para conferência."))
+  );
+}
 
 export default function OtPage() {
   const [status, setStatus] = useState("offline");
@@ -37,6 +44,14 @@ export default function OtPage() {
         monitor_id: savedMonitorId, mode: savedMonitorMode, status: "monitoring",
         message: "Reconectando ao processo em andamento...", fields: [], progress: 0,
       });
+    } else {
+      void getLatestRondaCreation().then((latest) => {
+        if (cancelled || !canRestoreRondaMonitor(latest)) return;
+        window.sessionStorage.setItem(MONITOR_STORAGE_KEY, latest.monitor_id);
+        window.sessionStorage.setItem(MONITOR_MODE_STORAGE_KEY, "ronda_creation");
+        setMonitorId(latest.monitor_id);
+        setMonitor(latest);
+      }).catch(() => undefined);
     }
     return () => { cancelled = true; };
   }, []);
@@ -85,34 +100,18 @@ export default function OtPage() {
     return () => { cancelled = true; if (timer !== undefined) window.clearTimeout(timer); };
   }, [monitorId]);
 
-  async function refreshFromSharePoint() {
+  async function reconcileRonda() {
     setError("");
-    setMonitor({ monitor_id: "", mode: "ronda_sharepoint", inspection_only: true, status: "starting",
-      message: "Atualizando os registros do SharePoint...", fields: [], progress: 0 });
+    setMonitor({ monitor_id: "", mode: "ronda_reconciliation", inspection_only: false, status: "starting",
+      message: "Conciliando OTs do BMA com as linhas pendentes do SharePoint...", fields: [], progress: 0 });
     try {
-      const { monitor_id } = await startRondaSharePointCollection();
+      const { monitor_id } = await startRondaReconciliation();
       window.sessionStorage.setItem(MONITOR_STORAGE_KEY, monitor_id);
-      window.sessionStorage.setItem(MONITOR_MODE_STORAGE_KEY, "ronda_sharepoint");
+      window.sessionStorage.setItem(MONITOR_MODE_STORAGE_KEY, "ronda_reconciliation");
       setMonitorId(monitor_id);
       setMonitor((current) => current ? { ...current, monitor_id } : current);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Falha ao atualizar os dados do SharePoint.");
-      setMonitor((current) => current ? { ...current, status: "failed" } : current);
-    }
-  }
-
-  async function updateRondaExcelOnSharePoint() {
-    setError("");
-    setMonitor({ monitor_id: "", mode: "ronda_excel_export", inspection_only: false, status: "starting",
-      message: "Preparando o Excel de OTs de Ronda...", fields: [], progress: 0 });
-    try {
-      const { monitor_id } = await startRondaExcelExport();
-      window.sessionStorage.setItem(MONITOR_STORAGE_KEY, monitor_id);
-      window.sessionStorage.setItem(MONITOR_MODE_STORAGE_KEY, "ronda_excel_export");
-      setMonitorId(monitor_id);
-      setMonitor((current) => current ? { ...current, monitor_id } : current);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Falha ao iniciar a atualização do Excel no SharePoint.");
+      setError(reason instanceof Error ? reason.message : "Falha ao conciliar as OTs de Ronda.");
       setMonitor((current) => current ? { ...current, status: "failed" } : current);
     }
   }
@@ -129,8 +128,19 @@ export default function OtPage() {
       setMonitorId(monitor_id);
       setMonitor((current) => current ? { ...current, monitor_id } : current);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Falha ao iniciar a criação das OTs.");
-      setMonitor((current) => current ? { ...current, status: "failed" } : current);
+      const message = reason instanceof Error ? reason.message : "Falha ao iniciar a criação das OTs.";
+      setError(message);
+      if (message.includes("Outra operação está usando o Microsoft Edge.")) {
+        const latest = await getLatestRondaCreation().catch(() => null);
+        if (canRestoreRondaMonitor(latest)) {
+          window.sessionStorage.setItem(MONITOR_STORAGE_KEY, latest.monitor_id);
+          window.sessionStorage.setItem(MONITOR_MODE_STORAGE_KEY, "ronda_creation");
+          setMonitorId(latest.monitor_id);
+          setMonitor(latest);
+          return;
+        }
+      }
+      setMonitor((current) => current ? { ...current, status: "failed", message } : current);
     }
   }
 
@@ -147,7 +157,7 @@ export default function OtPage() {
         getRondaDashboard().then(setDashboard).catch(() => undefined);
       }
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Falha ao encerrar a sessão do Firefox.");
+      setError(reason instanceof Error ? reason.message : "Falha ao encerrar a sessão do Microsoft Edge.");
     }
   }
 
@@ -189,14 +199,9 @@ export default function OtPage() {
               <p className="mt-1 text-sm text-muted-foreground">Acompanhamento de execuções e pendências das rondas.</p>
             </div>
             <div className="flex flex-wrap gap-2">
-              <button type="button" className="pcm-small-button" disabled={busy} onClick={() => void refreshFromSharePoint()}>
-                {busy && monitor?.mode === "ronda_sharepoint" ? <LoaderCircle size={16} className="animate-spin" /> : <RefreshCw size={16} />}
-                Atualizar dados
-              </button>
-              <button type="button" className="pcm-small-button" disabled={busy || (dashboard?.total ?? 0) === 0}
-                onClick={() => void updateRondaExcelOnSharePoint()}>
-                {busy && monitor?.mode === "ronda_excel_export" ? <LoaderCircle size={16} className="animate-spin" /> : <FileSpreadsheet size={16} />}
-                Atualizar Excel SharePoint
+              <button type="button" className="pcm-small-button" disabled={busy} onClick={() => void reconcileRonda()}>
+                {busy && monitor?.mode === "ronda_reconciliation" ? <LoaderCircle size={16} className="animate-spin" /> : <RefreshCw size={16} />}
+                Conciliar BMA / SharePoint
               </button>
               <button type="button" className="pcm-primary-button" disabled={busy || !hasCreatableOrders}
                 onClick={() => { setQuantity("uma"); setConfirmCreate(true); }}>
@@ -237,11 +242,12 @@ export default function OtPage() {
             {error && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 text-sm text-destructive">
               <p>{error}</p>
               {monitor?.mode === "ronda_creation" && monitor.status === "failed"
-                && monitor.message.includes("Firefox ficará aberto") && <button
+                && !!monitor.monitor_id && monitor.message.includes("Microsoft Edge ficará aberto") && <button
                   type="button" className="pcm-small-button" onClick={() => void releaseFailedCreationSession()}>
-                  <X size={15} /> Encerrar sessão Firefox
+                  <X size={15} /> Encerrar sessão Microsoft Edge
                 </button>}
-              {monitor?.mode === "ronda_creation" && monitor.status === "failed" && <button
+              {monitor?.mode === "ronda_creation" && monitor.status === "failed" && !!monitor.monitor_id
+                && !monitor.message.includes("Microsoft Edge ficará aberto") && <button
                 type="button" className="pcm-primary-button"
                 onClick={() => { setQuantity("lote"); setConfirmCreate(true); }}>
                 <RefreshCw size={15} /> Retomar lote
@@ -258,6 +264,40 @@ export default function OtPage() {
               <p className="mt-3 text-2xl font-semibold tabular-nums text-foreground">{value.toLocaleString("pt-BR")}</p>
             </article>)}
           </div>
+
+          {monitor?.mode === "ronda_reconciliation" && monitor.ronda_reconciliation_summary && <section
+            aria-labelledby="ronda-reconciliation-title" className="border-t border-border pt-5">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <h2 id="ronda-reconciliation-title" className="text-base font-semibold text-foreground">Resultado da conciliação</h2>
+              <p className="text-xs text-muted-foreground">
+                {monitor.ronda_reconciliation_summary.ots_bma} OTs BMA · {monitor.ronda_reconciliation_summary.atualizadas} linhas atualizadas · {monitor.ronda_reconciliation_summary.ambiguas} ambíguas · {monitor.ronda_reconciliation_summary.comp_ignoradas} COMP ignoradas
+              </p>
+            </div>
+            <div className="mt-3 max-h-[28rem] overflow-auto border-y border-border">
+              <table className="w-full min-w-[760px] border-collapse text-left text-xs">
+                <thead className="sticky top-0 bg-surface text-muted-foreground">
+                  <tr><th className="px-3 py-2 font-medium">SharePoint</th><th className="px-3 py-2 font-medium">Ronda</th><th className="px-3 py-2 font-medium">Data</th><th className="px-3 py-2 font-medium">OT BMA</th><th className="px-3 py-2 font-medium">Resultado</th></tr>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {(monitor.ronda_reconciliation ?? []).map((row) => {
+                    const matchLabel = row.resultado === "vinculo_direto" ? "Vínculo direto"
+                      : row.resultado === "vinculo_historico" ? "Vínculo histórico"
+                        : row.resultado.replaceAll("_", " ");
+                    const writeLabel = row.atualizacao_sharepoint === "atualizada" ? " · SharePoint atualizado"
+                      : row.atualizacao_sharepoint && row.atualizacao_sharepoint !== "nao_aplicavel"
+                        ? ` · ${row.atualizacao_sharepoint.replaceAll("_", " ")}` : "";
+                    return <tr key={row.sharepoint_id}>
+                      <td className="whitespace-nowrap px-3 py-2 text-foreground">#{row.sharepoint_id}</td>
+                      <td className="px-3 py-2 text-foreground">{row.ronda}</td>
+                      <td className="whitespace-nowrap px-3 py-2 text-muted-foreground">{row.data}</td>
+                      <td className="whitespace-nowrap px-3 py-2 font-medium text-foreground">{row.numero_ot || "—"}</td>
+                      <td className="min-w-64 px-3 py-2 text-muted-foreground">{matchLabel}{writeLabel}<span className="block">{row.erro_atualizacao || row.mensagem}</span></td>
+                    </tr>;
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>}
 
           <section aria-labelledby="round-summary-title" className="border-t border-border pt-5">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -296,7 +336,7 @@ export default function OtPage() {
         <section role="dialog" aria-modal="true" aria-labelledby="confirm-create-title" className="pcm-panel w-full max-w-lg p-5">
           <h2 id="confirm-create-title" className="text-lg font-semibold text-foreground">Confirmar criação das OTs</h2>
           <p className="mt-2 text-sm text-muted-foreground">
-            Serão processadas {requestedCount} OT(s). O sistema abrirá o Firefox, entrará no BMA e no Quick Report;
+            Serão processadas {requestedCount} OT(s). O sistema abrirá o Microsoft Edge, entrará no BMA e no Quick Report;
             cada número criado será salvo no SQL. A lista SharePoint não será alterada.
           </p>
           <div className="mt-4 inline-flex rounded-md border border-border p-1" role="group" aria-label="Quantidade de OTs">

@@ -2,11 +2,11 @@ import { forwardRef, type ButtonHTMLAttributes } from "react";
 import { cn } from "@/lib/utils";
 
 const VARIANTS = {
-  primary: "border-primary bg-primary text-primary-foreground hover:brightness-110",
-  accent: "border-accent bg-accent text-accent-foreground hover:brightness-95",
-  secondary: "border-border bg-surface text-foreground hover:border-primary/40 hover:bg-secondary",
+  primary: "pcm-primary-button",
+  accent: "pcm-primary-button",
+  secondary: "pcm-small-button",
   ghost: "border-transparent bg-transparent text-current hover:bg-foreground/10",
-  danger: "border-danger bg-danger text-primary-foreground hover:brightness-110",
+  danger: "pcm-danger-button",
 } as const;
 
 const SIZES = {

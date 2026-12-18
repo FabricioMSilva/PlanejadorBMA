@@ -94,24 +94,32 @@ def _round_executants(value) -> list[str]:
     return list(dict.fromkeys(name for name in (_sharepoint_value(row) for row in rows) if name))
 
 
-def abrir_sharepoint_autenticado(driver, timeout: int, progress=None) -> None:
+def abrir_sharepoint_autenticado(
+    driver, timeout: int, progress=None, *, target_url: str = ROUND_LIST_URL,
+) -> None:
     if progress:
-        progress("navegando", "Abrindo a lista AbrirOTRonda no SharePoint corporativo.", None, None)
+        progress("navegando", "Abrindo o destino solicitado no SharePoint corporativo.", None, None)
     try:
-        driver.get(ROUND_LIST_URL)
+        driver.get(target_url)
     except TimeoutException:
         pass
     auth_service = BMAService()
     email_submitted = False
+    stay_signed_in_submitted = False
 
     def sharepoint_authenticated(browser):
-        nonlocal email_submitted
+        nonlocal email_submitted, stay_signed_in_submitted
         current_url = browser.current_url
         hostname = (urlsplit(current_url).hostname or "").casefold()
-        if hostname in {"login.microsoftonline.com", "login.microsoft.com", "login.windows.net"} and not email_submitted:
-            email_submitted = auth_service._advance_microsoft_email(browser)
-            if email_submitted and progress:
-                progress("autenticacao", "E-mail enviado; aguardando senha ou MFA, se solicitado.", None, None)
+        if hostname in {"login.microsoftonline.com", "login.microsoft.com", "login.windows.net"}:
+            if not email_submitted:
+                email_submitted = auth_service._advance_microsoft_email(browser)
+                if email_submitted and progress:
+                    progress("autenticacao", "E-mail enviado; aguardando senha ou MFA, se solicitado.", None, None)
+            elif not stay_signed_in_submitted:
+                stay_signed_in_submitted = auth_service._accept_stay_signed_in(browser)
+                if stay_signed_in_submitted and progress:
+                    progress("autenticacao", "Confirmação 'Continuar conectado?' aceita.", None, None)
         return current_url.startswith(SITE + "/")
 
     try:
@@ -258,6 +266,175 @@ def coletar_ots_ronda(driver, timeout: int, profissionais: list[dict], progress=
             progress("lendo_itens", f"Lendo itens da lista AbrirOTRonda ({len(pending)} apta(s), {len(blocked)} bloqueada(s)).", None, len(pending) + len(blocked))
         next_url = urljoin(next_url, link)
     raise BMAServiceError("Lista AbrirOTRonda excedeu o limite de paginação.")
+
+
+def _sharepoint_api_request(driver, url: str, *, method="GET", headers=None, body=None) -> dict:
+    options = {
+        "method": method,
+        "credentials": "same-origin",
+        "headers": headers or {},
+    }
+    if body is not None:
+        options["body"] = body
+    result = driver.execute_async_script("""
+        const url=arguments[0], options=arguments[1], done=arguments[arguments.length-1];
+        fetch(url, options)
+          .then(async response => ({status:response.status,etag:response.headers.get("ETag"),body:await response.text()}))
+          .then(done).catch(error=>done({status:0,error:String(error)}));
+    """, url, options)
+    if not isinstance(result, dict):
+        raise BMAServiceError("Falha ao atualizar SharePoint: resposta inválida.")
+    if result.get("error"):
+        raise BMAServiceError(f"Falha ao atualizar SharePoint: {result['error']}")
+    try:
+        payload = json.loads(result.get("body") or "{}")
+    except json.JSONDecodeError:
+        payload = {}
+    return {
+        "status": int(result.get("status") or 0),
+        "etag": result.get("etag") or "",
+        "payload": payload if isinstance(payload, dict) else {},
+    }
+
+
+def salvar_ots_ronda_conciliadas(driver, results: list[dict], progress=None) -> list[dict]:
+    rows = [dict(result) for result in results if isinstance(result, dict)]
+    for row in rows:
+        row["atualizacao_sharepoint"] = "nao_aplicavel"
+    matched = [
+        row for row in rows
+        if row.get("resultado") in {"vinculo_direto", "vinculo_historico"}
+        and row.get("sharepoint_id") and row.get("numero_ot")
+    ]
+    if not matched:
+        return rows
+
+    accept = "application/json;odata=verbose"
+    context_response = _sharepoint_api_request(
+        driver, SITE + "/_api/contextinfo", method="POST",
+        headers={"Accept": accept, "Content-Type": accept}, body="",
+    )
+    if not 200 <= context_response["status"] < 300:
+        raise BMAServiceError(
+            "SharePoint não autorizou o token de gravação "
+            f"(HTTP {context_response['status']}); confirme permissão de edição."
+        )
+    context = context_response["payload"].get("d", {}).get("GetContextWebInformation", {})
+    digest = context.get("FormDigestValue")
+    if not digest:
+        raise BMAServiceError("SharePoint não retornou o token de gravação.")
+
+    list_url = SITE + "/_api/web/lists/getbytitle('AbrirOTRonda')"
+    list_response = _sharepoint_api_request(
+        driver, list_url + "?$select=ListItemEntityTypeFullName", headers={"Accept": accept},
+    )
+    list_data = list_response["payload"].get("d", {})
+    entity_type = list_data.get("ListItemEntityTypeFullName")
+    if not 200 <= list_response["status"] < 300 or not entity_type:
+        raise BMAServiceError("Não foi possível identificar o tipo de item da lista AbrirOTRonda.")
+
+    fields_url = list_url + "/fields?" + urlencode({
+        "$select": "Title,InternalName,TypeAsString,Hidden", "$top": "500",
+    }, safe=",/")
+    fields_response = _sharepoint_api_request(
+        driver, fields_url, headers={"Accept": "application/json;odata=nometadata"},
+    )
+    fields = fields_response["payload"].get("value", [])
+    columns = {
+        normalizar(str(field.get("Title") or "")): field
+        for field in fields if isinstance(field, dict) and not field.get("Hidden")
+    }
+    number_field = columns.get(normalizar("nOT"))
+    status_field = columns.get(normalizar("STATUS"))
+    if (
+        not 200 <= fields_response["status"] < 300
+        or not number_field or not status_field
+        or number_field.get("TypeAsString") != "Text"
+        or status_field.get("TypeAsString") != "Text"
+    ):
+        raise BMAServiceError("As colunas nOT e STATUS da lista AbrirOTRonda não são editáveis como texto.")
+    number_name = number_field["InternalName"]
+    status_name = status_field["InternalName"]
+
+    for index, row in enumerate(matched, start=1):
+        try:
+            item_id = int(row["sharepoint_id"])
+        except (TypeError, ValueError):
+            row["atualizacao_sharepoint"] = "falha_id"
+            continue
+        number = str(row["numero_ot"]).strip()
+        if not number or not all(character.isalnum() or character == "-" for character in number):
+            row["atualizacao_sharepoint"] = "falha_numero"
+            continue
+        item_url = list_url + f"/items({item_id})"
+        query = urlencode({"$select": f"Id,{number_name},{status_name}"}, safe=",/")
+        current_response = _sharepoint_api_request(
+            driver, item_url + "?" + query, headers={"Accept": accept},
+        )
+        current = current_response["payload"].get("d", {})
+        if not 200 <= current_response["status"] < 300 or not current:
+            row["atualizacao_sharepoint"] = "falha_leitura"
+            continue
+
+        current_status = normalizar(_sharepoint_value(current.get(status_name)))
+        current_number = _sharepoint_value(current.get(number_name)).strip()
+        if current_status == "COMP":
+            row["atualizacao_sharepoint"] = "ignorada_comp"
+            continue
+        if current_status != "PENDENTE":
+            row["atualizacao_sharepoint"] = "conflito_status"
+            continue
+        if current_number and normalizar(current_number) != normalizar(number):
+            row["atualizacao_sharepoint"] = "conflito_numero"
+            continue
+
+        bma_status = normalizar(str(row.get("status_bma") or ""))
+        target_status = "COMP" if bma_status in {"COMP", "CLOSE"} else current.get(status_name)
+        if current_number == number and current.get(status_name) == target_status:
+            row["atualizacao_sharepoint"] = "ja_atualizada"
+            continue
+
+        etag = current.get("__metadata", {}).get("etag") or current_response.get("etag")
+        if not etag:
+            row["atualizacao_sharepoint"] = "falha_etag"
+            continue
+        payload = {
+            "__metadata": {"type": entity_type},
+            number_name: number,
+            status_name: target_status,
+        }
+        write_response = _sharepoint_api_request(
+            driver, item_url, method="POST",
+            headers={
+                "Accept": accept, "Content-Type": accept,
+                "X-RequestDigest": digest, "X-HTTP-Method": "MERGE", "IF-MATCH": etag,
+            },
+            body=json.dumps(payload, ensure_ascii=False),
+        )
+        if write_response["status"] == 412:
+            row["atualizacao_sharepoint"] = "conflito_versao"
+            continue
+        if not 200 <= write_response["status"] < 300:
+            row["atualizacao_sharepoint"] = "falha_gravacao"
+            continue
+
+        verify_response = _sharepoint_api_request(
+            driver, item_url + "?" + query, headers={"Accept": accept},
+        )
+        verified = verify_response["payload"].get("d", {})
+        if (
+            200 <= verify_response["status"] < 300
+            and _sharepoint_value(verified.get(number_name)).strip() == number
+            and _sharepoint_value(verified.get(status_name)) == target_status
+        ):
+            row["atualizacao_sharepoint"] = "atualizada"
+            row["status_sharepoint"] = target_status
+        else:
+            row["atualizacao_sharepoint"] = "falha_verificacao"
+        if progress:
+            progress("gravando_sharepoint", f"Conferidos {index} de {len(matched)} vínculos únicos.", None, index)
+
+    return rows
 
 
 def coletar_ativos(driver, timeout: int, progress=None) -> list[dict]:

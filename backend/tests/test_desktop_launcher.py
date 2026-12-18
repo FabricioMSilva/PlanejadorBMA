@@ -17,16 +17,32 @@ launcher = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(launcher)
 
 
+def create_payload(root, *, missing=(), data_directory=None):
+    for relative in launcher.REQUIRED_RUNTIME_FILES:
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    data_directory = data_directory or root
+    for relative in launcher.REQUIRED_DATA_FILES:
+        if relative in missing:
+            continue
+        path = data_directory / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+
+
 class DesktopLauncherTests(unittest.TestCase):
     def test_environment_uses_only_packaged_browser_and_user_data(self):
         with tempfile.TemporaryDirectory() as temporary, \
-             patch.dict(os.environ, {"BMA_FIREFOX_BINARY": "personal-firefox", "BMA_WOTRACK_URL": "personal-url",
+             patch.dict(os.environ, {"BMA_EDGE_BINARY": "personal-edge", "BMA_WOTRACK_URL": "personal-url",
                                      "BMA_DESKTOP_TOKEN": "developer-token", "NODE_OPTIONS": "--inspect"}):
             root = Path(temporary) / "installed"
             data = Path(temporary) / "user-data"
             environment = launcher.desktop_environment(root, data, 18101, 18102)
-            self.assertEqual(environment["BMA_FIREFOX_BINARY"], str(root / "browser" / "firefox" / "firefox.exe"))
-            self.assertEqual(environment["BMA_FIREFOX_PROFILE"], str(data / "FirefoxProfile"))
+            self.assertEqual(environment["BMA_BROWSER"], "edge")
+            self.assertEqual(environment["BMA_EDGEDRIVER"], str(root / "browser" / "msedgedriver.exe"))
+            self.assertEqual(environment["BMA_EDGE_PROFILE"], str(data / "EdgeProfile"))
+            self.assertNotIn("BMA_EDGE_BINARY", environment)
             self.assertEqual(environment["HOSTNAME"], "127.0.0.1")
             self.assertNotEqual(environment["BMA_DESKTOP_TOKEN"], "developer-token")
             self.assertNotIn("BMA_WOTRACK_URL", environment)
@@ -41,13 +57,7 @@ class DesktopLauncherTests(unittest.TestCase):
     def test_payload_requires_employee_reference_roster(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            for relative in (
-                "runtime/node.exe", "frontend/server.js", "browser/firefox/firefox.exe",
-                "browser/geckodriver.exe",
-            ):
-                path = root / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.touch()
+            create_payload(root, missing={"database/data/funcionario.json"})
 
             with self.assertRaisesRegex(RuntimeError, "database/data/funcionario.json"):
                 launcher.validate_payload(root)
@@ -55,19 +65,26 @@ class DesktopLauncherTests(unittest.TestCase):
     def test_payload_accepts_employee_reference_in_pyinstaller_internal_directory(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            for relative in (
-                "runtime/node.exe", "frontend/server.js", "browser/firefox/firefox.exe",
-                "browser/geckodriver.exe",
-            ):
-                path = root / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.touch()
-            bundle = root / "_internal"
-            reference = bundle / "database/data/funcionario.json"
-            reference.parent.mkdir(parents=True)
-            reference.touch()
+            create_payload(root, data_directory=root / "_internal")
 
             launcher.validate_payload(root)
+
+    def test_seed_copies_initial_database_and_preserves_existing_user_data(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "installed"
+            source = root / "_internal" / "database" / "data"
+            source.mkdir(parents=True)
+            (source / "funcionario.json").write_text("reference", encoding="utf-8")
+            (source / "bma_intranet.db").write_text("seed", encoding="utf-8")
+            (source / "additional-data.json").write_text("all files", encoding="utf-8")
+            user_data = Path(temporary) / "user-data"
+
+            self.assertEqual(launcher.seed_user_data_from_bundle(root, user_data), 3)
+            database = user_data / "database" / "data" / "bma_intranet.db"
+            self.assertEqual(database.read_text(encoding="utf-8"), "seed")
+            database.write_text("user changes", encoding="utf-8")
+            self.assertEqual(launcher.seed_user_data_from_bundle(root, user_data), 0)
+            self.assertEqual(database.read_text(encoding="utf-8"), "user changes")
 
     def test_preflight_failure_closes_temporary_launcher_log(self):
         directory = str(Path(__file__).resolve().parents[2] / "distribution" / "windows")

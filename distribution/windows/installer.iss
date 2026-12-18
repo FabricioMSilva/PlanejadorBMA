@@ -13,7 +13,7 @@
 
 [Setup]
 AppId={{75337384-744F-48DD-A84C-880A41DF5A2A}
-AppName=Planning & Scheduling
+AppName=BMA Intranet
 AppVersion={#AppVersion}
 AppPublisher=MICHELIN
 AppComments=Planning & Scheduling Michelin - Centro Operacional
@@ -21,14 +21,14 @@ DefaultDirName={localappdata}\Programs\Michelin\PlanningScheduling
 DisableDirPage=yes
 UsePreviousAppDir=yes
 UsePreviousTasks=yes
-DefaultGroupName=Planning & Scheduling
+DefaultGroupName=BMA Intranet
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 OutputDir={#OutputDir}
-OutputBaseFilename=Planning-Scheduling-Setup-{#AppVersion}
+OutputBaseFilename=Instalador_BMA_Intranet
 SetupIconFile={#BuildDir}\planning.ico
 UninstallDisplayIcon={app}\PlanningScheduling.exe
 WizardStyle=modern
@@ -39,7 +39,7 @@ SolidCompression=yes
 AppMutex=Local\Michelin.PlanningScheduling
 CloseApplications=no
 RestartApplications=no
-UninstallDisplayName=Planning & Scheduling Michelin
+UninstallDisplayName=BMA Intranet - Michelin
 DisableWelcomePage=no
 LicenseFile={#PayloadDir}\DISTRIBUTION-NOTICE.txt
 
@@ -51,7 +51,7 @@ WelcomeLabel1=MICHELIN%nPlanning & Scheduling%nCentro Operacional
 WelcomeLabel2=Este assistente instala o Planning & Scheduling neste computador.%n%nO aplicativo inclui os componentes necessarios. O acesso ao BMA e SharePoint utiliza sua propria autenticacao corporativa.
 
 [Tasks]
-Name: "desktopicon"; Description: "Criar atalho na Area de Trabalho"; GroupDescription: "Atalhos:"; Flags: unchecked
+Name: "desktopicon"; Description: "Criar atalho na Area de Trabalho"; GroupDescription: "Atalhos:"
 
 [InstallDelete]
 Type: filesandordirs; Name: "{app}\_internal"
@@ -60,15 +60,18 @@ Type: filesandordirs; Name: "{app}\runtime"
 Type: filesandordirs; Name: "{app}\browser"
 Type: filesandordirs; Name: "{app}\licenses"
 
+[UninstallDelete]
+Type: filesandordirs; Name: "{localappdata}\Michelin\PlanningScheduling"
+
 [Files]
 Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\Planning & Scheduling"; Filename: "{app}\PlanningScheduling.exe"; WorkingDir: "{app}"
-Name: "{autodesktop}\Planning & Scheduling"; Filename: "{app}\PlanningScheduling.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\BMA Intranet"; Filename: "{app}\PlanningScheduling.exe"; WorkingDir: "{app}"
+Name: "{autodesktop}\BMA Intranet"; Filename: "{app}\PlanningScheduling.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\PlanningScheduling.exe"; Description: "Abrir Planning & Scheduling"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\PlanningScheduling.exe"; Description: "Abrir BMA Intranet"; Flags: nowait postinstall skipifsilent
 
 [Code]
 function InitializeSetup(): Boolean;

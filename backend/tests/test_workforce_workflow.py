@@ -15,7 +15,9 @@ import backend.models.database as database
 from backend.models.workforce_identity import vincular_ativos
 from backend.services.BMAService import BMAService, BMAServiceError
 from backend.services.labor_planning import calcular_equipe
-from backend.services.nf_workforce import _load_ronda_reference, coletar_ativos, coletar_ots_ronda
+from backend.services.nf_workforce import (
+    _load_ronda_reference, abrir_sharepoint_autenticado, coletar_ativos, coletar_ots_ronda,
+)
 from backend.services.ronda_sharepoint_report import (
     atualizar_excel_ots_ronda, baixar_excel_ots_ronda, criar_excel_ots_ronda,
     enviar_excel_ots_ronda,
@@ -161,6 +163,64 @@ class WorkforceIdentityTests(unittest.TestCase):
                 coletar_ots_ronda(driver, 10, [])
 
         auth_service._advance_microsoft_email.assert_called_once_with(driver)
+
+    def test_sharepoint_authentication_opens_requested_target_url(self):
+        target_url = "https://michelingroup.sharepoint.com/sites/NF-RES/Documentos/Forms/AllItems.aspx?id=cronogramas"
+        driver = Mock(current_url=target_url)
+
+        with (
+            patch("backend.services.nf_workforce.BMAService"),
+            patch("backend.services.nf_workforce.WebDriverWait") as wait,
+        ):
+            wait.return_value.until.side_effect = lambda condition: self.assertTrue(condition(driver))
+            abrir_sharepoint_autenticado(driver, 10, target_url=target_url)
+
+        driver.get.assert_called_once_with(target_url)
+
+    def test_sharepoint_login_accepts_continue_connected_prompt_after_email(self):
+        driver = Mock(current_url="https://login.microsoftonline.com/tenant/oauth2/authorize")
+        auth_service = Mock()
+        auth_service._advance_microsoft_email.return_value = True
+
+        def accept_prompt(browser):
+            browser.current_url = "https://michelingroup.sharepoint.com/sites/NF-RES/Lists/AbrirOTRonda/AllItems.aspx"
+            return True
+
+        auth_service._accept_stay_signed_in.side_effect = accept_prompt
+
+        def wait_until(condition):
+            self.assertFalse(condition(driver))
+            self.assertFalse(condition(driver))
+            self.assertTrue(condition(driver))
+
+        with (
+            patch("backend.services.nf_workforce.BMAService", return_value=auth_service),
+            patch("backend.services.nf_workforce.WebDriverWait") as wait,
+        ):
+            wait.return_value.until.side_effect = wait_until
+            abrir_sharepoint_autenticado(driver, 10)
+
+        auth_service._advance_microsoft_email.assert_called_once_with(driver)
+        auth_service._accept_stay_signed_in.assert_called_once_with(driver)
+
+    def test_accept_stay_signed_in_clicks_sim_only_for_expected_prompt(self):
+        service = BMAService()
+        driver = Mock()
+        prompt = Mock(text="Continuar conectado?")
+        yes_button = Mock(text="Sim")
+        yes_button.get_attribute.return_value = None
+
+        def find_visible_control(_driver, _by, selector, predicate):
+            if "kmsiTitle" in selector:
+                return prompt if predicate(prompt) else None
+            if "@role='button'" in selector:
+                return yes_button if predicate(yes_button) else None
+            return None
+
+        with patch.object(service, "_find_matching_in_frames", side_effect=find_visible_control):
+            self.assertTrue(service._accept_stay_signed_in(driver))
+
+        yes_button.click.assert_called_once_with()
 
 
 class RondaReferenceTests(unittest.TestCase):
@@ -478,11 +538,18 @@ class WorkforcePersistenceTests(unittest.TestCase):
             profissional("OUT", fullname="Pessoa de outro setor", maintenanceshop="RES-OTHER", worklocation="OUTRO"),
             profissional("NO", fullname="Fora da lista", maintenanceshop="RES-TC-NF"),
             profissional("ABBR", fullname="Outro Nome Completo", maintenanceshop="", worklocation=""),
+            profissional("NEW", fullname="Moacir Junior", maintenanceshop="RES-OTHER", worklocation="OUTRO"),
         ], roster=[{"id": 1, "nome": "Pessoa de outro setor"}, {"id": 2, "nome": "Outro Nome"}])
-        self.assertEqual(len(database.conferencia_nf(sectors)["candidatos"]), 3)
+        self.assertEqual(len(database.conferencia_nf(sectors)["candidatos"]), 4)
         database.salvar_vinculo_nf(sectors, 2, "BR", "ABBR")
         result = database.listar_mao_de_obra(sectors)
         self.assertEqual({p["matricula"] for p in result["profissionais"]}, {"OUT", "ABBR"})
+        database.salvar_vinculo_nf(sectors, 2, "BR", "NEW")
+        conference = database.conferencia_nf(sectors)
+        replaced = next(row for row in conference["vinculados"] if row["id"] == 2)
+        self.assertEqual(replaced["matricula_bma"], "NEW")
+        result = database.listar_mao_de_obra(sectors)
+        self.assertEqual({p["matricula"] for p in result["profissionais"]}, {"OUT", "NEW"})
         plan = plano(executantes=[executante("OUT", capacidade="dias_8h", dias_disponiveis=["2026-11-02"])])
         self.assertEqual(calcular_equipe(plan, result)["total_horas"], 8)
 
@@ -524,6 +591,17 @@ class WorkforcePersistenceTests(unittest.TestCase):
         for name in ("  ", "x" * 81):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 database.salvar_equipe_nomeada(data, name)
+
+    def test_named_team_deletion_is_sector_scoped_and_normalizes_name(self):
+        data = plano().model_dump(mode="json")
+        other = {**data, "setores": ["RES-TC-NC"]}
+        database.salvar_equipe_nomeada(data, "Equipe A", persistir_atual=False)
+        database.salvar_equipe_nomeada(other, "Equipe A", persistir_atual=False)
+
+        self.assertTrue(database.excluir_equipe_nomeada(["res-tc-nf"], " equipe   a "))
+        self.assertEqual(database.listar_equipes_salvas(["RES-TC-NF"]), [])
+        self.assertEqual(len(database.listar_equipes_salvas(["RES-TC-NC"])), 1)
+        self.assertFalse(database.excluir_equipe_nomeada(["RES-TC-NF"], "Equipe A"))
 
     def test_defaults_are_isolated_by_planner_and_sector(self):
         data = plano(planejador="Planner").model_dump(mode="json")
@@ -641,6 +719,27 @@ class WorkforceApiTests(unittest.TestCase):
             "anterior": "PREPARED", "novo": "COMP",
         })
 
+    def test_ots_sync_reconciles_stale_active_order_and_brings_new_order(self):
+        self.db.criar_sincronizacao("ots-reconcile", ["RES-TC-NF"])
+        stale = {
+            "siteid": "RES", "wonum": "RES0999", "status": "PREPARED",
+            "maintenanceshop": "RES-TC-NF", "description": "Saiu da carteira",
+        }
+        new_order = {
+            "siteid": "RES", "wonum": "RES2002", "status": "PREPARED",
+            "maintenanceshop": "RES-TC-NF", "description": "Nova carteira",
+        }
+        self.db.upsert_ordens_trabalho([stale], ["RES-TC-NF"])
+
+        with patch.object(self.routes.bma_service, "listar_ots_por_setor", return_value=[new_order]):
+            self.routes._executar_sincronizacao("ots-reconcile", ["RES-TC-NF"])
+
+        orders = {order["wonum"]: order for order in self.db.listar_ordens_trabalho(["RES-TC-NF"])}
+        self.assertNotIn("RES0999", orders)
+        self.assertEqual(orders["RES2002"]["status"], "PREPARED")
+        run = self.db.obter_sincronizacao("ots-reconcile")
+        self.assertIn("1 OT(s) ativa(s) retirada(s)", run["mensagem"])
+
     def test_manual_refresh_success_failure_and_conflict(self):
         with patch.object(self.routes.bma_service, "atualizar_mao_de_obra", return_value=(
             [profissional()], [{"id": 1, "nome": "Profissional de teste"}],
@@ -703,6 +802,17 @@ class WorkforceApiTests(unittest.TestCase):
         ))
         self.assertEqual(self.db.obter_equipe(data["setores"]), data)
         self.assertEqual(len(self.db.listar_equipes_salvas(data["setores"])), 2)
+
+    def test_named_team_api_deletes_only_the_requested_saved_team(self):
+        data = plano(planejador="Planner").model_dump(mode="json")
+        self.db.salvar_equipe_nomeada(data, "Equipe A", persistir_atual=False)
+        payload = self.routes.ExcluirEquipeNomeadaPayload(nome="equipe a", setores=data["setores"])
+
+        self.assertEqual(self.routes.remover_equipe_nomeada(payload), {"deleted": True})
+        self.assertEqual(self.db.listar_equipes_salvas(data["setores"]), [])
+        with self.assertRaises(HTTPException) as missing:
+            self.routes.remover_equipe_nomeada(payload)
+        self.assertEqual(missing.exception.status_code, 404)
 
     def test_six_hour_days_save_history_and_default_without_dates(self):
         self.db.salvar_planejamento([], ["RES-TC-NF"], [profissional()],

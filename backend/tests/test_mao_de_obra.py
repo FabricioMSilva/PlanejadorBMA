@@ -78,6 +78,12 @@ class LaborDatabaseTests(unittest.TestCase):
         both = database.listar_mao_de_obra(["RES-TC-NF", "RES-TC-NC"], filtrar_nf=False)
         self.assertEqual(both["total"], 3)
         self.assertEqual(database.listar_mao_de_obra(["RES-UNKNOWN"])["total"], 1)
+        database.salvar_planejamento([], ["RES-MATRM-NR1"], [
+            profissional("NR1", maintenanceshop="RES-MATRM-NR1"),
+            profissional("ALCEU", laborcode="B108679", maintenanceshop="RES-TC-GMAT"),
+        ])
+        nrc_people = database.listar_mao_de_obra(["RES-MATRM-NR1"], filtrar_nf=False)
+        self.assertEqual({person["matricula"] for person in nrc_people["profissionais"]}, {"B108679", "NR1"})
         with self.assertRaises(ValueError):
             database.listar_mao_de_obra([])
 

@@ -1,7 +1,7 @@
 import json
 import sqlite3
 from contextlib import contextmanager, nullcontext
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 from .workforce_identity import normalizar, vincular_ativos
@@ -24,6 +24,37 @@ def get_connection() -> Iterator[sqlite3.Connection]:
         raise
     finally:
         conn.close()
+
+
+def registrar_etapa_pcm(plano_id: str, revisao: int, etapa: int) -> None:
+    if etapa not in {4, 5, 6}:
+        raise ValueError("Somente as etapas 4, 5 e 6 exigem recibo persistido.")
+    now = datetime.now(timezone.utc).isoformat()
+    with get_connection() as conn:
+        plan = conn.execute("SELECT revisao, status, dados_json FROM pcm_planos WHERE id=?", (plano_id,)).fetchone()
+        if plan is None:
+            raise LookupError("Planejamento nao encontrado.")
+        if plan["revisao"] != revisao:
+            raise ValueError("A revisão mudou; atualize o planejamento antes de concluir a etapa.")
+        if etapa == 6:
+            schedule = json.loads(plan["dados_json"])
+            if plan["status"] != "confirmado" or not schedule.get("blocos"):
+                raise ValueError("Confirme um cronograma nesta revisão antes de gerar o e-mail.")
+        conn.execute(
+            """INSERT INTO pcm_workflow_completions (plano_id, revisao, etapa, concluida_em)
+               VALUES (?, ?, ?, ?) ON CONFLICT(plano_id, revisao, etapa)
+               DO UPDATE SET concluida_em=excluded.concluida_em""",
+            (plano_id, revisao, etapa, now),
+        )
+
+
+def listar_etapas_pcm(plano_id: str, revisao: int) -> dict[int, str]:
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT etapa, concluida_em FROM pcm_workflow_completions WHERE plano_id=? AND revisao=?",
+            (plano_id, revisao),
+        ).fetchall()
+    return {int(row["etapa"]): row["concluida_em"] for row in rows}
 
 
 def _numero_ot_sharepoint(item: dict[str, Any]) -> str:
@@ -90,6 +121,9 @@ def init_db() -> None:
                               json_extract(dados_json, '$.schedstart.description'))
                 ELSE json_extract(dados_json, '$.schedstart') END""",
             "planning_status": """CASE
+                WHEN status = 'PREPARED'
+                     AND NULLIF(TRIM(COALESCE(schedstart, '')), '') IS NOT NULL
+                    THEN 'Planejada'
                 WHEN NULLIF(TRIM(COALESCE(lead, '')), '') IS NOT NULL
                      AND NULLIF(TRIM(COALESCE(schedstart, '')), '') IS NOT NULL
                     THEN 'Planejada'
@@ -121,6 +155,32 @@ def init_db() -> None:
             """
             CREATE INDEX IF NOT EXISTS idx_ordens_inicio_planejado
             ON ordens_trabalho (schedstart)
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ordens_trabalho_databricks (
+                wonum TEXT PRIMARY KEY,
+                siteid TEXT NOT NULL,
+                status TEXT,
+                maintenanceshop TEXT NOT NULL,
+                worktype TEXT,
+                description TEXT,
+                fnlconstraint TEXT,
+                targstartdate TEXT,
+                targcompdate TEXT,
+                sneconstraint TEXT,
+                schedstart TEXT,
+                schedfinish TEXT,
+                dados_json TEXT NOT NULL,
+                sincronizado_em TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_ordens_databricks_setor_status
+            ON ordens_trabalho_databricks (maintenanceshop, status)
             """
         )
         conn.execute(
@@ -213,11 +273,27 @@ def init_db() -> None:
             )
         """)
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS bma_selected_planning_checks (
+                siteid TEXT NOT NULL,
+                wonum TEXT NOT NULL,
+                source_changedate TEXT NOT NULL,
+                checked_at TEXT NOT NULL,
+                result_json TEXT NOT NULL,
+                PRIMARY KEY (siteid, wonum)
+            )
+        """)
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS pcm_revisoes (
                 plano_id TEXT NOT NULL, revisao INTEGER NOT NULL,
                 salvo_em TEXT NOT NULL, motivo TEXT NOT NULL, dados_json TEXT NOT NULL,
                 pdf BLOB NOT NULL,
                 PRIMARY KEY (plano_id, revisao)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS pcm_workflow_completions (
+                plano_id TEXT NOT NULL, revisao INTEGER NOT NULL, etapa INTEGER NOT NULL,
+                concluida_em TEXT NOT NULL, PRIMARY KEY (plano_id, revisao, etapa)
             )
         """)
         conn.execute("""
@@ -854,7 +930,7 @@ def falhar_criacao_ronda(sharepoint_ids: list[int], message: str) -> None:
 
 def criar_sincronizacao(job_id: str, setores: list[str], tipo: str = "ots") -> None:
     now = datetime.now(timezone.utc).isoformat()
-    message = "Sincronização recebida; aguardando iniciar o Firefox."
+    message = "Sincronização recebida; aguardando iniciar o Microsoft Edge."
     with get_connection() as conn:
         conn.execute(
             """
@@ -952,6 +1028,171 @@ def _attribute_value(record: dict[str, Any], name: str, default: str = "") -> st
     return str(value) if value is not None else default
 
 
+TERMINAL_ORDER_STATUSES = {"CAN", "CANCELADA", "CLOSE", "COMP", "HISTEDIT"}
+
+
+def limpar_ordens_trabalho(setores: list[str]) -> int:
+    selected_sectors = {setor.upper().strip() for setor in setores if setor.strip()}
+    if not selected_sectors:
+        return 0
+    placeholders = ",".join("?" for _ in selected_sectors)
+    with get_connection() as conn:
+        cursor = conn.execute(
+            f"DELETE FROM ordens_trabalho WHERE maintenanceshop IN ({placeholders})",
+            tuple(sorted(selected_sectors)),
+        )
+        conn.execute(
+            f"DELETE FROM ordens_trabalho_snapshots WHERE maintenanceshop IN ({placeholders})",
+            tuple(sorted(selected_sectors)),
+        )
+        conn.execute(
+            f"DELETE FROM ordens_trabalho_alteracoes WHERE maintenanceshop IN ({placeholders})",
+            tuple(sorted(selected_sectors)),
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        latest = conn.execute(
+            "SELECT job_id FROM planejamento_sync_runs WHERE tipo='ots' ORDER BY iniciada_em DESC LIMIT 1"
+        ).fetchone()
+        if latest:
+            conn.execute(
+                """
+                UPDATE planejamento_sync_runs SET
+                    status='failed', etapa='banco_zerado', mensagem=?, erro=?,
+                    ots_lidas=0, ots_salvas=0, atualizada_em=?, concluida_em=?
+                WHERE job_id=?
+                """,
+                (
+                    "Banco de OTs dos setores selecionados foi zerado. Execute uma nova coleta.",
+                    "Banco de OTs zerado pelo usuário.",
+                    now,
+                    now,
+                    latest["job_id"],
+                ),
+            )
+        return cursor.rowcount if cursor.rowcount is not None else 0
+
+
+def reconcile_ordens_trabalho(records: list[dict[str, Any]], setores: list[str]) -> int:
+    """Retira somente OTs locais ainda ativas que não apareceram em uma coleta concluída."""
+    selected_sectors = {setor.upper() for setor in setores}
+    if not selected_sectors:
+        return 0
+    collected = {
+        (_attribute_value(record, "siteid", "RES").upper(), _attribute_value(record, "wonum").upper())
+        for record in records
+        if _attribute_value(record, "wonum")
+    }
+    removed = 0
+    placeholders = ",".join("?" for _ in selected_sectors)
+    with get_connection() as conn:
+        rows = conn.execute(
+            f"SELECT siteid, wonum, status FROM ordens_trabalho WHERE maintenanceshop IN ({placeholders})",
+            tuple(sorted(selected_sectors)),
+        ).fetchall()
+        for row in rows:
+            key = (str(row["siteid"] or "RES").upper(), str(row["wonum"] or "").upper())
+            status = str(row["status"] or "").upper()
+            if status not in TERMINAL_ORDER_STATUSES and key not in collected:
+                conn.execute("DELETE FROM ordens_trabalho WHERE siteid=? AND wonum=?", key)
+                removed += 1
+    return removed
+
+
+def upsert_ordens_trabalho_databricks(records: list[dict[str, Any]], setores: list[str]) -> int:
+    selected_sectors = {setor.strip().upper() for setor in setores if setor.strip()}
+    if not selected_sectors:
+        raise ValueError("Selecione ao menos um setor de manutenção.")
+    sincronizado_em = datetime.now(timezone.utc).isoformat()
+    saved = 0
+    current_wonums: set[str] = set()
+    with get_connection() as conn:
+        for record in records:
+            dados = record.get("dados") if isinstance(record.get("dados"), dict) else {}
+            wonum = str(record.get("wonum") or dados.get("Wonum") or "").strip().upper()
+            if not wonum:
+                continue
+            siteid = str(record.get("siteid") or dados.get("Site_BMA") or "RES").strip().upper()
+            status = str(record.get("status") or dados.get("Status") or "").strip().upper()
+            maintenanceshop = str(record.get("maintenanceshop") or dados.get("Maintenanceshop") or "").strip().upper()
+            if maintenanceshop not in selected_sectors:
+                continue
+            worktype = str(record.get("worktype") or dados.get("Worktype") or "").strip().upper()
+            conn.execute(
+                """
+                INSERT INTO ordens_trabalho_databricks (
+                    wonum, siteid, status, maintenanceshop, worktype, description,
+                    fnlconstraint, targstartdate, targcompdate, sneconstraint,
+                    schedstart, schedfinish, dados_json, sincronizado_em
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(wonum) DO UPDATE SET
+                    siteid=excluded.siteid,
+                    status=excluded.status,
+                    maintenanceshop=excluded.maintenanceshop,
+                    worktype=excluded.worktype,
+                    description=excluded.description,
+                    fnlconstraint=excluded.fnlconstraint,
+                    targstartdate=excluded.targstartdate,
+                    targcompdate=excluded.targcompdate,
+                    sneconstraint=excluded.sneconstraint,
+                    schedstart=excluded.schedstart,
+                    schedfinish=excluded.schedfinish,
+                    dados_json=excluded.dados_json,
+                    sincronizado_em=excluded.sincronizado_em
+                """,
+                (
+                    wonum, siteid, status, maintenanceshop, worktype,
+                    str(record.get("description") or dados.get("Description") or ""),
+                    str(record.get("fnlconstraint") or dados.get("Finish_No_Later_Than") or ""),
+                    str(record.get("targstartdate") or dados.get("Target_Start_Date") or ""),
+                    str(record.get("targcompdate") or dados.get("Target_Complete_Date") or ""),
+                    str(record.get("sneconstraint") or dados.get("Start_No_Earlier") or ""),
+                    str(record.get("schedstart") or dados.get("Scheduled_Start_Date") or ""),
+                    str(record.get("schedfinish") or dados.get("Scheduled_Finish_Date") or ""),
+                    json.dumps(record, ensure_ascii=False), sincronizado_em,
+                ),
+            )
+            current_wonums.add(wonum)
+            saved += 1
+        placeholders = ", ".join("?" for _ in selected_sectors)
+        params = list(selected_sectors)
+        if current_wonums:
+            wonum_placeholders = ", ".join("?" for _ in current_wonums)
+            params.extend(sorted(current_wonums))
+            conn.execute(
+                f"DELETE FROM ordens_trabalho_databricks WHERE maintenanceshop IN ({placeholders}) AND wonum NOT IN ({wonum_placeholders})",
+                params,
+            )
+        else:
+            conn.execute(
+                f"DELETE FROM ordens_trabalho_databricks WHERE maintenanceshop IN ({placeholders})",
+                params,
+            )
+    return saved
+
+
+def _merge_local_record(previous: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    def merge(previous_value: Any, incoming_value: Any) -> Any:
+        if isinstance(previous_value, dict) and isinstance(incoming_value, dict):
+            merged = dict(previous_value)
+            for key, value in incoming_value.items():
+                if key in merged:
+                    merged[key] = merge(merged[key], value)
+                elif value not in (None, "", [], {}):
+                    merged[key] = value
+            return merged
+        if isinstance(previous_value, list) and isinstance(incoming_value, list):
+            combined = list(previous_value)
+            for item in incoming_value:
+                if item not in combined:
+                    combined.append(item)
+            return combined
+        if incoming_value in (None, "", [], {}):
+            return previous_value
+        return incoming_value
+
+    return merge(previous, incoming)
+
+
 def upsert_ordens_trabalho(
     records: list[dict[str, Any]], setores: list[str],
     *, connection: sqlite3.Connection | None = None,
@@ -982,10 +1223,7 @@ def upsert_ordens_trabalho(
             ).fetchone()
             if previous:
                 previous_record = json.loads(previous["dados_json"])
-                if not record.get("wplabor") and previous_record.get("wplabor_lido_em"):
-                    for field in ("wplabor", "wplabor_origem", "wplabor_lido_em"):
-                        if field in previous_record:
-                            record[field] = previous_record[field]
+                record = _merge_local_record(previous_record, record)
                 changes = {
                     field: {
                         "anterior": previous_record.get(field),
@@ -1055,6 +1293,119 @@ def upsert_ordens_trabalho(
             salvas += 1
 
     return salvas
+
+
+def aplicar_verificacoes_planejamento_bma(resultados: list[dict[str, Any]]) -> int:
+    applied = 0
+    with get_connection() as conn:
+        for result in resultados:
+            if result.get("situacao_consulta") != "sucesso":
+                continue
+            siteid = str(result.get("siteid", "")).strip().upper()
+            wonum = str(result.get("numero_ot", "")).strip().upper()
+            if not siteid or not wonum:
+                continue
+            row = conn.execute(
+                "SELECT dados_json FROM ordens_trabalho WHERE siteid=? AND wonum=?",
+                (siteid, wonum),
+            ).fetchone()
+            if not row:
+                continue
+            record = json.loads(row["dados_json"])
+            nested = record.get("dados")
+            if not isinstance(nested, dict):
+                nested = {}
+                record["dados"] = nested
+            if result.get("inicio_planejado"):
+                record["schedstart"] = result["inicio_planejado"]
+                nested["Scheduled_Start_Date"] = result["inicio_planejado"]
+            if result.get("termino_planejado"):
+                record["schedfinish"] = result["termino_planejado"]
+                nested["Scheduled_Finish_Date"] = result["termino_planejado"]
+            dados_adicionais = record.setdefault("dados_adicionais", {})
+            if not isinstance(dados_adicionais, dict):
+                dados_adicionais = {}
+                record["dados_adicionais"] = dados_adicionais
+            atribuicoes = result.get("dados_adicionais", {}).get("atribuicoes")
+            if isinstance(atribuicoes, list) and atribuicoes:
+                dados_adicionais["atribuicoes"] = atribuicoes
+            conn.execute(
+                "UPDATE ordens_trabalho SET dados_json=? WHERE siteid=? AND wonum=?",
+                (json.dumps(record, ensure_ascii=False), siteid, wonum),
+            )
+            applied += 1
+    return applied
+
+
+def salvar_verificacoes_planejamento_bma(
+    ordens: list[dict[str, Any]], resultados: list[dict[str, Any]],
+) -> int:
+    changedates = {
+        (_attribute_value(order, "siteid").strip().upper(), _attribute_value(order, "wonum").strip().upper()):
+        _attribute_value(order, "changedate").strip()
+        for order in ordens
+    }
+    checked_at = datetime.now(timezone.utc).isoformat()
+    saved = 0
+    with get_connection() as conn:
+        for result in resultados:
+            siteid = str(result.get("siteid", "")).strip().upper()
+            wonum = str(result.get("numero_ot", "")).strip().upper()
+            source_changedate = changedates.get((siteid, wonum), "")
+            if not siteid or not wonum or not source_changedate or result.get("situacao_consulta") != "sucesso":
+                continue
+            conn.execute(
+                """INSERT INTO bma_selected_planning_checks (
+                       siteid, wonum, source_changedate, checked_at, result_json
+                   ) VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(siteid, wonum) DO UPDATE SET
+                       source_changedate=excluded.source_changedate,
+                       checked_at=excluded.checked_at,
+                       result_json=excluded.result_json""",
+                (siteid, wonum, source_changedate, checked_at, json.dumps(result, ensure_ascii=False)),
+            )
+            saved += 1
+    return saved
+
+
+def listar_verificacoes_planejamento_bma(
+    ordens: list[dict[str, Any]], *, max_age: timedelta = timedelta(hours=24),
+    now: datetime | None = None,
+) -> dict[tuple[str, str], dict[str, Any]]:
+    requested: dict[tuple[str, str], str] = {}
+    for order in ordens:
+        siteid = _attribute_value(order, "siteid").strip().upper()
+        wonum = _attribute_value(order, "wonum").strip().upper()
+        changedate = _attribute_value(order, "changedate").strip()
+        if siteid and wonum and changedate:
+            requested[(siteid, wonum)] = changedate
+    if not requested:
+        return {}
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=timezone.utc)
+    cached: dict[tuple[str, str], dict[str, Any]] = {}
+    with get_connection() as conn:
+        for key, source_changedate in requested.items():
+            row = conn.execute(
+                """SELECT source_changedate, checked_at, result_json
+                   FROM bma_selected_planning_checks WHERE siteid=? AND wonum=?""",
+                key,
+            ).fetchone()
+            if not row or row["source_changedate"] != source_changedate:
+                continue
+            try:
+                checked_at = datetime.fromisoformat(row["checked_at"].replace("Z", "+00:00"))
+                if checked_at.tzinfo is None:
+                    checked_at = checked_at.replace(tzinfo=timezone.utc)
+                age = current_time - checked_at
+                result = json.loads(row["result_json"])
+            except (TypeError, ValueError):
+                continue
+            if age < timedelta(0) or age > max_age or result.get("situacao_consulta") != "sucesso":
+                continue
+            cached[key] = {"resultado": result, "verificada_em": row["checked_at"]}
+    return cached
 
 
 def salvar_mao_de_obra_preparacao(siteid: str, wonum: str, linhas: list[dict[str, Any]]) -> int:
@@ -1211,6 +1562,18 @@ def salvar_equipe_nomeada(plan: dict, nome: str, *, persistir_atual: bool = True
     return {"nome": name, "salvo_em": saved_at, "planejamento": plan}
 
 
+def excluir_equipe_nomeada(setores: list[str], nome: str) -> bool:
+    name = " ".join(nome.split())
+    if not name or len(name) > 80:
+        raise ValueError("Informe um nome de equipe com até 80 caracteres.")
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "DELETE FROM planejamento_equipes_salvas WHERE setores=? AND nome_normalizado=?",
+            (_chave_setores(setores), name.casefold()),
+        )
+    return cursor.rowcount > 0
+
+
 def listar_historico(setores: list[str]) -> list[dict]:
     with get_connection() as conn:
         return [{"id": r["id"], "salvo_em": r["salvo_em"], "planejamento": json.loads(r["dados_json"])}
@@ -1269,6 +1632,12 @@ def salvar_vinculo_nf(setores: list[str], sharepoint_id: int, orgid: str, matric
             raise ValueError("Essa matrícula já possui outro vínculo SharePoint.") from exc
 
 
+def remover_vinculo_nf(sharepoint_id: int) -> bool:
+    with get_connection() as conn:
+        cursor = conn.execute("DELETE FROM nf_vinculos WHERE sharepoint_id=?", (sharepoint_id,))
+    return cursor.rowcount > 0
+
+
 def listar_mao_de_obra(setores: list[str] | None = None, *, filtrar_nf: bool = True) -> dict[str, Any]:
     query = "SELECT * FROM mao_de_obra WHERE worksite='RES'"
     parameters: list[str] = []
@@ -1277,6 +1646,9 @@ def listar_mao_de_obra(setores: list[str] | None = None, *, filtrar_nf: bool = T
         parameters = sorted(set(setor.upper() for setor in setores))
         if not parameters:
             raise ValueError("Selecione ao menos um setor de manutenção.")
+        nrc_sectors = {"RES-MATRM-NR1", "RES-MATRM-NR2", "RES-MATRM-NR3", "RES-MATRM-NRC"}
+        if nrc_sectors.intersection(parameters):
+            parameters = sorted(set(parameters).union({"RES-TC-GMAT", "RES-MATRM-GMAT"}))
         if not (filtrar_nf and nf_scope):
             query += f" AND (UPPER(setor) IN ({','.join('?' for _ in parameters)}) OR UPPER(worklocation) = 'NFE')"
         else:
@@ -1324,6 +1696,46 @@ def listar_mao_de_obra(setores: list[str] | None = None, *, filtrar_nf: bool = T
             "total": len(people), "profissionais": people, "verificacao_nf": verification}
 
 
+def calcular_status_planejamento_ot(record: dict[str, Any]) -> str:
+    dados = record.get("dados") if isinstance(record.get("dados"), dict) else record
+    status = str(record.get("status") or dados.get("status") or "").strip().upper()
+    schedstart = str(record.get("schedstart") or dados.get("schedstart") or dados.get("Scheduled_Start_Date") or "").strip()
+
+    atribuicoes = []
+    adicionais = dados.get("dados_adicionais")
+    if isinstance(adicionais, dict) and isinstance(adicionais.get("atribuicoes"), list):
+        atribuicoes = adicionais["atribuicoes"]
+    if not atribuicoes and isinstance(dados.get("atribuicoes"), list):
+        atribuicoes = dados["atribuicoes"]
+
+    wplabor = dados.get("wplabor")
+    labor_sources = [atribuicoes]
+    if isinstance(wplabor, list):
+        labor_sources.append(wplabor)
+
+    has_labor = False
+    for rows in labor_sources:
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            labor = str(row.get("laborcode") or row.get("labor_code") or row.get("matricula") or row.get("mão de obra") or row.get("mao de obra") or "").strip()
+            status_atribuicao = str(row.get("assignment_status") or row.get("status_atribuicao") or "").strip().upper()
+            if labor and status_atribuicao not in {"UNASSIGNED", "WAITASGN", "NOT_ASSIGNED", "NOT ASSIGNED"}:
+                has_labor = True
+                break
+        if has_labor:
+            break
+
+    if status == "PREPARED" and schedstart and has_labor:
+        return "Planejada"
+    if schedstart or has_labor:
+        return "Parcial"
+    lead = dados.get("lead")
+    if lead not in (None, ""):
+        return "Parcial"
+    return "Não verificada"
+
+
 def listar_ordens_trabalho(
     setores: list[str],
     statuses: list[str] | None = None,
@@ -1348,20 +1760,22 @@ def listar_ordens_trabalho(
     with get_connection() as conn:
         rows = conn.execute(query, parameters).fetchall()
 
-    return [
-        {
+    records = []
+    for row in rows:
+        dados = json.loads(row["dados_json"])
+        record = {
             "siteid": row["siteid"],
             "wonum": row["wonum"],
             "status": row["status"],
             "maintenanceshop": row["maintenanceshop"],
-            "dados": json.loads(row["dados_json"]),
+            "dados": dados,
             "lead": row["lead"],
             "schedstart": row["schedstart"],
-            "planning_status": row["planning_status"],
+            "planning_status": calcular_status_planejamento_ot({**dados, "status": row["status"], "schedstart": row["schedstart"]}),
             "sincronizado_em": row["sincronizado_em"],
         }
-        for row in rows
-    ]
+        records.append(record)
+    return records
 
 
 def listar_alteracoes_ordens_trabalho(

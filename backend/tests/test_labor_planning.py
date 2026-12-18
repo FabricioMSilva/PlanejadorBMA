@@ -116,11 +116,10 @@ class LaborPlanningTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             plano(executantes=[executante(jornada="equipe", equipe=5)])
 
-    def test_active_person_from_another_sector_is_rejected(self):
+    def test_active_person_from_another_sector_is_accepted(self):
         labor = cadastro()
         labor["profissionais"][0]["setor"] = "RES-TC-NC"
-        with self.assertRaisesRegex(ValueError, "setores selecionados"):
-            calcular_equipe(plano(), labor)
+        self.assertEqual(calcular_equipe(plano(), labor)["total_horas"], 30)
         plan = plano(setores=["RES-TC-NF", "res-tc-nc"])
         self.assertEqual(calcular_equipe(plan, labor)["total_horas"], 30)
 
@@ -134,8 +133,13 @@ class LaborPlanningTests(unittest.TestCase):
             executante("TEST1"), executante("TEST2"),
         ]), labor)["total_horas"], 60)
         labor["profissionais"][0]["local_trabalho"] = "NFE-AREA"
-        with self.assertRaisesRegex(ValueError, "setores selecionados"):
-            calcular_equipe(plano(), labor)
+        self.assertEqual(calcular_equipe(plano(), labor)["total_horas"], 30)
+
+    def test_manual_team_allows_person_from_any_bma_sector(self):
+        labor = cadastro()
+        labor["profissionais"][0]["setor"] = "RES-MATRM-NR3"
+        plan = plano(permitir_qualquer_usuario_bma=True)
+        self.assertEqual(calcular_equipe(plan, labor)["total_horas"], 30)
 
     def test_saved_team_restores_by_sector_and_survives_catalog_refresh(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(

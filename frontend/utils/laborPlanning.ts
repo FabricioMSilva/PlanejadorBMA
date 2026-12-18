@@ -7,12 +7,27 @@ export type ConfiguracaoExecutante = Omit<ExecutantePlanejado, "jornada"> & {
 export const chaveExecutante = (person: { orgid: string; matricula: string }) =>
   JSON.stringify([person.orgid, person.matricula]);
 
+export function uniquePendingSharePointEmployees<T extends { id: number; nome: string }>(
+  pending: T[], linked: readonly { nome: string }[],
+): T[] {
+  const normalizeName = (name: string) => name.trim().replace(/\s+/g, " ").normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase("pt-BR");
+  const linkedNames = new Set(linked.map((person) => normalizeName(person.nome)));
+  const visibleNames = new Set<string>();
+  return pending.filter((person) => {
+    const name = normalizeName(person.nome);
+    if (!name || linkedNames.has(name) || visibleNames.has(name)) return false;
+    visibleNames.add(name);
+    return true;
+  });
+}
+
 type PlannerPerson = Pick<Profissional, "matricula" | "nome">;
 const normalizePlannerSearch = (value: string) => value.trim().normalize("NFD")
   .replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase("pt-BR");
 
 export function formatPlannerIdentity(person: PlannerPerson): string {
-  const matricula = person.matricula.trim(), nome = person.nome.trim();
+  const matricula = String(person.matricula ?? "").trim(), nome = String(person.nome ?? "").trim();
   if (!matricula || !nome) throw new Error("O funcionário precisa ter matrícula e nome cadastrados.");
   return `${matricula} - ${nome}`.toLocaleUpperCase("pt-BR");
 }
@@ -20,7 +35,7 @@ export function formatPlannerIdentity(person: PlannerPerson): string {
 export function searchPlannerPeople(query: string, people: PlannerPerson[]): PlannerPerson[] {
   const normalized = normalizePlannerSearch(query);
   if (!normalized) return [];
-  return people.filter((person) => person.matricula.trim() && person.nome.trim()
+  return people.filter((person) => String(person.matricula ?? "").trim() && String(person.nome ?? "").trim()
     && (normalizePlannerSearch(person.matricula).includes(normalized)
       || normalizePlannerSearch(person.nome).includes(normalized)))
     .slice(0, 8);
@@ -32,7 +47,7 @@ export function resolvePlannerIdentity(value: string, people: PlannerPerson[]): 
   for (const person of people) {
     let identity: string;
     try { identity = formatPlannerIdentity(person); } catch { continue; }
-    if ([person.matricula, person.nome, identity].some((candidate) => normalizePlannerSearch(candidate) === query))
+    if ([String(person.matricula ?? ""), String(person.nome ?? ""), identity].some((candidate) => normalizePlannerSearch(candidate) === query))
       matches.set(identity, person);
   }
   if (matches.size !== 1) {
@@ -163,17 +178,66 @@ export function diasUteis(inicio: string, fim: string): string[] {
   return days;
 }
 
-export function configurarDiasDisponiveis(member: ConfiguracaoExecutante, inicio: string, fim: string): ConfiguracaoExecutante {
+export function feriadosNacionaisBrasil(year: number): Set<string> {
+  const a = year % 19, b = Math.floor(year / 100), c = year % 100;
+  const d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25);
+  const g = Math.floor((b - f + 1) / 3), h = (19 * a + b - d - g + 15) % 30;
+  const i = Math.floor(c / 4), k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7;
+  const m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const easterOffset = h + l - 7 * m + 114;
+  const easter = new Date(year, Math.floor(easterOffset / 31) - 1, (easterOffset % 31) + 1);
+  const goodFriday = new Date(year, easter.getMonth(), easter.getDate() - 2);
+  return new Set([
+    `${year}-01-01`, `${goodFriday.getFullYear()}-${String(goodFriday.getMonth() + 1).padStart(2, "0")}-${String(goodFriday.getDate()).padStart(2, "0")}`,
+    `${year}-04-21`, `${year}-05-01`, `${year}-09-07`, `${year}-10-12`,
+    `${year}-11-02`, `${year}-11-15`, `${year}-11-20`, `${year}-12-25`,
+  ]);
+}
+
+export function diasRegulares(
+  inicio: string, fim: string, jornada: ConfiguracaoExecutante["jornada"],
+  equipe?: number | null, calendar?: CalendarioTurnos | null,
+): string[] {
+  if (jornada === "adm") {
+    const years = [...new Set(diasUteis(inicio, fim).map((day) => Number(day.slice(0, 4))))];
+    const holidays = new Set(years.flatMap((year) => [...feriadosNacionaisBrasil(year)]));
+    return diasUteis(inicio, fim).filter((day) => !holidays.has(day));
+  }
+  if (jornada === "equipe") return escalaPeriodo(inicio, fim, equipe, calendar)
+    ?.filter((row) => row.turno !== "F" && row.turno !== "X").map((row) => row.data) ?? [];
+  return [];
+}
+
+export type TurnoPlanejado = "ADM" | "A" | "B" | "C" | "F" | "X";
+
+export function turnoPlanejadoNoDia(
+  member: Pick<ExecutantePlanejado, "jornada" | "equipe">, day: string, calendar?: CalendarioTurnos | null,
+): TurnoPlanejado | null {
+  if (member.jornada === "adm") return "ADM";
+  if (member.jornada === "00-08") return "A";
+  if (member.jornada === "08-16") return "B";
+  if (member.jornada === "16-00") return "C";
+  if (member.jornada !== "equipe" || member.equipe == null) return null;
+  const shift = calendar?.dias[day]?.[String(member.equipe)]?.turno;
+  return shift === "A" || shift === "B" || shift === "C" || shift === "F" || shift === "X" ? shift : null;
+}
+
+export function configurarDiasDisponiveis(
+  member: ConfiguracaoExecutante, inicio: string, fim: string, calendar?: CalendarioTurnos | null,
+): ConfiguracaoExecutante {
   return {
     ...member, jornada: member.jornada || "adm", capacidade: "dias_8h",
     dias_disponiveis: (member.capacidade === "dias_6h" || member.capacidade === "dias_8h") && member.dias_disponiveis != null
       ? member.dias_disponiveis.filter((day) => day >= inicio && day <= fim)
-      : diasUteis(inicio, fim).filter((day) => !(member.ausencias ?? []).includes(day)),
+      : diasRegulares(inicio, fim, member.jornada || "adm", member.equipe, calendar)
+        .filter((day) => !(member.ausencias ?? []).includes(day)),
     ajuste_horas: 0, ajustes_datas: {}, ausencias: [],
   };
 }
 
-export function reutilizarEquipe(plan: PlanejamentoEquipe, inicio: string, fim: string): ConfiguracaoExecutante[] {
+export function reutilizarEquipe(
+  plan: PlanejamentoEquipe, inicio: string, fim: string, calendar?: CalendarioTurnos | null,
+): ConfiguracaoExecutante[] {
   const samePeriod = plan.inicio === inicio && plan.fim === fim;
   return plan.executantes.map((member) => ({
     ...member,
@@ -181,6 +245,6 @@ export function reutilizarEquipe(plan: PlanejamentoEquipe, inicio: string, fim: 
     ajustes_datas: samePeriod ? member.ajustes_datas ?? {} : {},
     ajuste_horas: samePeriod ? member.ajuste_horas : 0,
     ...((member.capacidade === "dias_6h" || member.capacidade === "dias_8h") ? { dias_disponiveis: samePeriod && member.dias_disponiveis != null
-      ? member.dias_disponiveis : diasUteis(inicio, fim) } : {}),
+      ? member.dias_disponiveis : diasRegulares(inicio, fim, member.jornada, member.equipe, calendar) } : {}),
   }));
 }

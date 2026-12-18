@@ -2,11 +2,15 @@
 
 from copy import deepcopy
 from datetime import date, datetime
+from io import BytesIO
+import json
 from threading import Event, Lock, Thread
 from time import monotonic, sleep
 import unicodedata
 from uuid import uuid4
 
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill
 from selenium.common.exceptions import ElementClickInterceptedException, TimeoutException, WebDriverException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -18,14 +22,20 @@ from models.database import (
     listar_itens_ronda_para_criacao, listar_itens_ronda_sharepoint, listar_mao_de_obra, registrar_historico_ot,
     marcar_ot_ronda_salva, registrar_numero_ot_ronda, registrar_ot_ronda_criada,
     salvar_funcionarios_ronda, salvar_itens_ronda_sharepoint,
+    get_connection,
     salvar_mao_de_obra_preparacao,
+    upsert_ordens_trabalho,
 )
-from services.nf_workforce import abrir_sharepoint_autenticado, coletar_ots_ronda
+from services.nf_workforce import (
+    abrir_sharepoint_autenticado, coletar_ots_ronda, salvar_ots_ronda_conciliadas,
+)
+from services.ronda_reconciliation import reconciliar_ots_ronda
 from services.ronda_sharepoint_report import (
     atualizar_excel_ots_ronda, baixar_excel_ots_ronda, enviar_excel_ots_ronda,
 )
+from services.pcm_sharepoint import publish_schedule
 from services.ronda_quick_report import create_ronda_work_order
-from services.ronda_work_orders import prepare_ronda_orders
+from services.ronda_work_orders import load_ronda_rules, prepare_ronda_orders
 
 WOTRACK_URL = (
     "https://workspace.manage.rbmanca4.rosa-maximo-prod.aws.michelin.com/"
@@ -106,7 +116,7 @@ class BmaPageMonitor(PlanningReadMixin):
                 "state": {
                     "monitor_id": monitor_id,
                     "status": "starting",
-                    "message": "Iniciando Firefox e abrindo Rastrear Ordem de Trabalho.",
+                    "message": "Iniciando Microsoft Edge e abrindo Rastrear Ordem de Trabalho.",
                     "fields": [],
                     "elapsed_seconds": 0,
                     "stage": "starting",
@@ -128,6 +138,40 @@ class BmaPageMonitor(PlanningReadMixin):
         for driver in drivers_to_close:
             Thread(target=self._close_browser, args=(driver,), daemon=True).start()
         Thread(target=self._run, args=(monitor_id, selected), daemon=True).start()
+        return {"monitor_id": monitor_id}
+
+    def start_planned_search(self, setores: list[str], inicio: str, fim: str):
+        normalized_sectors = list(dict.fromkeys(str(setor).strip().upper() for setor in setores if str(setor).strip()))
+        if not normalized_sectors or len(normalized_sectors) > 28:
+            raise BMAServiceError("Informe de um a 28 setores válidos.")
+        if any(not all(character.isalnum() or character == "-" for character in setor) for setor in normalized_sectors):
+            raise BMAServiceError("Um ou mais códigos de setor são inválidos.")
+        try:
+            start_day = date.fromisoformat(inicio)
+            finish_day = date.fromisoformat(fim)
+        except (TypeError, ValueError) as exc:
+            raise BMAServiceError("Informe um período válido no formato AAAA-MM-DD.") from exc
+        if finish_day < start_day:
+            raise BMAServiceError("O fim do período deve ser igual ou posterior ao início.")
+
+        monitor_id = uuid4().hex
+        with self._lock:
+            self._sessions[monitor_id] = {
+                "state": {
+                    "monitor_id": monitor_id, "mode": "planned_search", "inspection_only": True,
+                    "status": "starting", "stage": "starting", "progress": 0,
+                    "message": "Conectando ao BMA e buscando OTs programadas.",
+                    "fields": [], "queue_total": 0, "processadas": 0,
+                    "selected_wonums": [], "planned_orders": [],
+                    "setores": normalized_sectors, "inicio": inicio, "fim": fim,
+                },
+                "stop": Event(), "driver": None,
+            }
+        Thread(
+            target=self._run_planned_search,
+            args=(monitor_id, normalized_sectors, inicio, fim),
+            daemon=True,
+        ).start()
         return {"monitor_id": monitor_id}
 
     def start_search(self, wonum: str):
@@ -153,10 +197,53 @@ class BmaPageMonitor(PlanningReadMixin):
                 or not wonum or not all(character.isalnum() or character == "-" for character in wonum)
             ):
                 raise BMAServiceError("Site ou número de OT inválido para coleta.")
+            with get_connection() as conn:
+                saved = conn.execute(
+                    "SELECT dados_json FROM ordens_trabalho WHERE siteid=? AND wonum=?",
+                    (siteid, wonum),
+                ).fetchone()
+            already_collected = False
+            if saved:
+                record = json.loads(saved["dados_json"])
+                already_collected = bool(record.get("wplabor_lido_em")) and isinstance(record.get("wplabor"), list)
+            if already_collected:
+                continue
             selected.append(wonum)
             normalized_orders.append({"siteid": siteid, "wonum": wonum})
         if len(set(selected)) != len(selected):
             raise BMAServiceError("A lista de coleta contém OTs duplicadas.")
+        if not normalized_orders:
+            monitor_id = uuid4().hex
+            now = datetime.now().isoformat()
+            with self._lock:
+                self._sessions[monitor_id] = {
+                    "state": {
+                        "monitor_id": monitor_id,
+                        "mode": "preparation_collection",
+                        "inspection_only": True,
+                        "status": "completed",
+                        "stage": "concluded",
+                        "progress": 100,
+                        "message": "Todas as OTs selecionadas já possuem especialidades coletadas.",
+                        "selected_wonums": [],
+                        "queue_total": 0,
+                        "current_order_index": 0,
+                        "current_wonum": None,
+                        "completed_wonums": [],
+                        "failed_wonums": [],
+                        "collected_count": 0,
+                        "rows_found": 0,
+                        "empty_count": 0,
+                        "failed_count": 0,
+                        "elapsed_seconds": 0,
+                        "started_at": now,
+                        "updated_at": now,
+                    },
+                    "stop": Event(),
+                    "driver": None,
+                    "orders": [],
+                }
+            return {"monitor_id": monitor_id}
 
         drivers_to_close = []
         with self._lock:
@@ -202,7 +289,7 @@ class BmaPageMonitor(PlanningReadMixin):
 
     def start_ronda_sharepoint(self):
         if self._browser_lock.locked():
-            raise BMAServiceError("Outra operação está usando o Firefox. Aguarde antes de consultar as OTs de Ronda.")
+            raise BMAServiceError("Outra operação está usando o Microsoft Edge. Aguarde antes de consultar as OTs de Ronda.")
         monitor_id = uuid4().hex
         with self._lock:
             self._sessions[monitor_id] = {
@@ -226,9 +313,102 @@ class BmaPageMonitor(PlanningReadMixin):
         Thread(target=self._run_ronda_sharepoint, args=(monitor_id,), daemon=True).start()
         return {"monitor_id": monitor_id}
 
+    def start_ronda_reconciliation(self):
+        if self._browser_lock.locked():
+            raise BMAServiceError("Outra operação está usando o Microsoft Edge. Aguarde antes de conciliar as OTs de Ronda.")
+        monitor_id = uuid4().hex
+        with self._lock:
+            self._sessions[monitor_id] = {
+                "state": {
+                    "monitor_id": monitor_id,
+                    "mode": "ronda_reconciliation",
+                    "inspection_only": False,
+                    "status": "starting",
+                    "stage": "starting",
+                    "progress": 0,
+                    "message": "Preparando a conciliação entre BMA e SharePoint.",
+                    "fields": [],
+                    "queue_total": 0,
+                    "ronda_reconciliation": [],
+                    "ronda_reconciliation_summary": {},
+                },
+                "stop": Event(),
+                "driver": None,
+            }
+        Thread(target=self._run_ronda_reconciliation, args=(monitor_id,), daemon=True).start()
+        return {"monitor_id": monitor_id}
+
+    def start_sharepoint_publish(self, plan_id, revision, snapshot, executantes):
+        monitor_id = uuid4().hex
+        with self._lock:
+            self._sessions[monitor_id] = {
+                "state": {
+                    "monitor_id": monitor_id,
+                    "mode": "sharepoint_publish",
+                    "status": "starting",
+                    "message": "Preparando os PDFs do cronograma.",
+                    "fields": [],
+                    "progress": 0,
+                    "stage": "starting",
+                    "queue_total": len(executantes) + 1,
+                    "processadas": 0,
+                    "elapsed_seconds": 0,
+                },
+                "stop": Event(),
+                "driver": None,
+                "orders": [],
+            }
+        Thread(
+            target=self._run_sharepoint_publish,
+            args=(monitor_id, plan_id, revision, snapshot, executantes),
+            daemon=True,
+        ).start()
+        return {"monitor_id": monitor_id}
+
+    def _run_sharepoint_publish(self, monitor_id, plan_id, revision, snapshot, executantes):
+        started_at = monotonic()
+        self._browser_lock.acquire()
+        try:
+            self._update(
+                monitor_id, status="monitoring", stage="generating_pdfs", progress=5,
+                message="Gerando PDFs localmente antes de acessar o SharePoint.",
+            )
+
+            def progress(stage, message, value, processed):
+                self._update(
+                    monitor_id, status="monitoring", stage=stage, progress=value,
+                    processadas=processed, message=message,
+                    elapsed_seconds=round(monotonic() - started_at),
+                )
+
+            result = publish_schedule(
+                plan_id, revision, snapshot, executantes, progress=progress, headless=True,
+            )
+            uploaded = int(result["geral"]["status"] in {"enviado", "atualizado"}) + sum(
+                item["status"] == "enviado" for item in result["pessoais"]
+            )
+            updated = int(result["geral"]["status"] == "atualizado") + sum(
+                item["status"] == "atualizado" for item in result["pessoais"]
+            )
+            self._update(
+                monitor_id, status="completed", stage="completed", progress=100,
+                processadas=len(result["pessoais"]) + 1, sharepoint_result=result,
+                elapsed_seconds=round(monotonic() - started_at),
+                message=(f"Publicação concluída: {uploaded} PDF(s) enviados; "
+                         f"{updated} arquivo(s) existente(s) atualizado(s)."),
+            )
+        except Exception as exc:
+            self._update(
+                monitor_id, status="failed", stage="failed", progress=100,
+                elapsed_seconds=round(monotonic() - started_at),
+                message=f"Falha ao publicar cronogramas: {str(exc).strip() or type(exc).__name__}",
+            )
+        finally:
+            self._browser_lock.release()
+
     def start_ronda_excel_export(self):
         if self._browser_lock.locked():
-            raise BMAServiceError("Outra operação está usando o Firefox. Aguarde antes de atualizar o Excel de Ronda.")
+            raise BMAServiceError("Outra operação está usando o Microsoft Edge. Aguarde antes de atualizar o Excel de Ronda.")
         monitor_id = uuid4().hex
         with self._lock:
             self._sessions[monitor_id] = {
@@ -243,8 +423,6 @@ class BmaPageMonitor(PlanningReadMixin):
         return {"monitor_id": monitor_id}
 
     def start_ronda_creation(self, *, retry_failed: bool = True, limit: int | None = None):
-        if self._browser_lock.locked():
-            raise BMAServiceError("Outra operação está usando o Firefox. Aguarde antes de criar OTs.")
         if limit not in (None, 1):
             raise BMAServiceError("A quantidade deve ser 1 OT ou o lote completo.")
         items = listar_itens_ronda_para_criacao(incluir_falhas=retry_failed)
@@ -260,26 +438,59 @@ class BmaPageMonitor(PlanningReadMixin):
         ))
         if not orders:
             raise BMAServiceError("Não há grupos completos de rondas prontos para criar. Verifique as execuções aguardando no calendário.")
-        iniciar_criacao_ronda(sharepoint_ids)
-        monitor_id = uuid4().hex
-        resume_event = Event()
-        resume_event.set()
+
         with self._lock:
+            reusable_session = None
+            if self._browser_lock.locked():
+                for previous_session in reversed(self._sessions.values()):
+                    previous_state = previous_session["state"]
+                    driver = previous_session.get("driver")
+                    if (
+                        previous_state.get("mode") != "ronda_creation"
+                        or previous_state.get("status") != "failed"
+                        or driver is None
+                    ):
+                        continue
+                    try:
+                        has_open_window = bool(driver.window_handles)
+                    except WebDriverException:
+                        has_open_window = False
+                    if has_open_window:
+                        reusable_session = previous_session
+                        break
+                if reusable_session is None:
+                    raise BMAServiceError("Outra operação está usando o Microsoft Edge. Aguarde antes de criar OTs.")
+
+            iniciar_criacao_ronda(sharepoint_ids)
+            reusable_driver = reusable_session.get("driver") if reusable_session else None
+            monitor_id = uuid4().hex
+            resume_event = Event()
+            resume_event.set()
+            if reusable_session:
+                reusable_session["driver"] = None
+                reusable_session["state"].update(
+                    status="reused", stage="reused",
+                    message=f"Sessão Microsoft Edge transferida para a execução {monitor_id}.",
+                )
             self._sessions[monitor_id] = {
                 "state": {
                     "monitor_id": monitor_id, "mode": "ronda_creation", "inspection_only": False,
                     "status": "starting", "stage": "starting", "progress": 0,
-                    "message": "Preparando OTs e abrindo o BMA.", "fields": [],
+                    "message": (
+                        "Reutilizando a sessão Microsoft Edge aberta e entrando no Quick Report."
+                        if reusable_driver is not None else "Preparando OTs e abrindo o BMA."
+                    ),
+                    "browser_reused": reusable_driver is not None, "fields": [],
                     "queue_total": len(orders), "current_order_index": 0,
                     "current_wonum": None, "ronda_ots_criadas": [],
                     "ronda_ots_salvas": [], "ronda_remaining": remaining_count,
                     "failed_wonums": [], "ronda_waiting": prepared["waiting"], "events": [],
                 },
-                "stop": Event(), "pause": Event(), "resume": resume_event, "driver": None,
+                "stop": Event(), "pause": Event(), "resume": resume_event, "driver": reusable_driver,
             }
         Thread(
             target=self._run_ronda_creation,
-            args=(monitor_id, orders, sharepoint_ids, prepared["waiting"], remaining_count),
+            args=(monitor_id, orders, sharepoint_ids, prepared["waiting"], remaining_count, reusable_driver),
             daemon=True,
         ).start()
         return {"monitor_id": monitor_id}
@@ -314,21 +525,113 @@ class BmaPageMonitor(PlanningReadMixin):
             )
             return deepcopy(session["state"])
 
-    def _run_ronda_creation(self, monitor_id, orders, all_sharepoint_ids, waiting, remaining_count=0):
-        driver = None
+    def _sync_saved_ronda_orders_to_sharepoint(self, monitor_id, driver, service, saved, created):
+        completed_orders = {
+            (str(order.get("numero_ot") or "").strip(), tuple(order.get("sharepoint_ids") or []))
+            for order in created
+        }
+        rows = []
+        for order in saved:
+            number = str(order.get("numero_ot") or "").strip()
+            sharepoint_ids = tuple(order.get("sharepoint_ids") or [])
+            if not number:
+                continue
+            status_bma = "COMP" if (number, sharepoint_ids) in completed_orders else ""
+            rows.extend({
+                "sharepoint_id": item_id,
+                "numero_ot": number,
+                "resultado": "vinculo_direto",
+                "status_bma": status_bma,
+            } for item_id in sharepoint_ids)
+
+        if not rows:
+            return {
+                "attempted": 0, "updated": 0, "error": "", "rows": [],
+                "message": "SharePoint: nenhuma OT com número salvo para sincronizar.",
+            }
+
+        sync_driver = driver
+        owns_driver = False
+        try:
+            try:
+                handles = sync_driver.window_handles if sync_driver is not None else []
+            except WebDriverException:
+                handles = []
+            if not handles:
+                sync_driver = service._create_browser(page_load_strategy="eager", headless=False)
+                owns_driver = True
+                self._registrar_driver(monitor_id, sync_driver)
+
+            self._update(
+                monitor_id, stage="syncing_sharepoint", progress=94,
+                message=f"Sincronizando {len(rows)} vínculo(s) confirmado(s) na lista SharePoint.",
+            )
+
+            def sharepoint_progress(_stage, message, _page=None, count=None):
+                progress = 95 + min(4, int((count or 0) * 4 / len(rows)))
+                self._update(
+                    monitor_id, stage="syncing_sharepoint", progress=progress, message=message,
+                )
+
+            abrir_sharepoint_autenticado(sync_driver, service.login_timeout, sharepoint_progress)
+            results = salvar_ots_ronda_conciliadas(sync_driver, rows, sharepoint_progress)
+        except Exception as exc:
+            error = str(exc).strip() or type(exc).__name__
+            return {
+                "attempted": len(rows), "updated": 0, "error": error, "rows": [],
+                "message": f"SharePoint não atualizado: {error}.",
+            }
+        finally:
+            if owns_driver and sync_driver is not None:
+                self._close_browser(sync_driver)
+                with self._lock:
+                    session = self._sessions.get(monitor_id)
+                    if session and session.get("driver") is sync_driver:
+                        session["driver"] = None
+
+        updated = sum(row.get("atualizacao_sharepoint") == "atualizada" for row in results)
+        already_updated = sum(row.get("atualizacao_sharepoint") == "ja_atualizada" for row in results)
+        preserved_comp = sum(row.get("atualizacao_sharepoint") == "ignorada_comp" for row in results)
+        unresolved = [
+            row for row in results
+            if row.get("atualizacao_sharepoint") not in {"atualizada", "ja_atualizada", "ignorada_comp"}
+        ]
+        message = (
+            f"SharePoint: {updated} linha(s) atualizada(s), {already_updated} já atualizada(s) e "
+            f"{preserved_comp} COMP preservada(s)."
+        )
+        if unresolved:
+            details = ", ".join(
+                f"ID {row.get('sharepoint_id')}: {row.get('atualizacao_sharepoint')}"
+                for row in unresolved[:5]
+            )
+            message += f" Falhas/conflitos: {details}."
+        return {
+            "attempted": len(rows), "updated": updated, "error": "",
+            "rows": results, "message": message,
+        }
+
+    def _run_ronda_creation(
+        self, monitor_id, orders, all_sharepoint_ids, waiting, remaining_count=0, driver=None,
+    ):
         keep_browser_open = False
         created = []
         saved = []
         checkpoints = {}
         started_at = monotonic()
-        self._browser_lock.acquire()
+        if driver is None:
+            self._browser_lock.acquire()
         try:
             service = BMAService()
             self._update(
                 monitor_id, status="monitoring", stage="authenticating", progress=3,
-                message="Abrindo o Firefox, autenticando no BMA e entrando no Quick Report.",
+                message=(
+                    "Reutilizando a sessão Microsoft Edge, autenticando no BMA e entrando no Quick Report."
+                    if driver is not None else "Abrindo o Microsoft Edge, autenticando no BMA e entrando no Quick Report."
+                ),
             )
-            driver = service._create_browser(page_load_strategy="eager", headless=False)
+            if driver is None:
+                driver = service._create_browser(page_load_strategy="eager", headless=False)
             self._registrar_driver(monitor_id, driver)
             driver.set_page_load_timeout(service.timeout)
             driver.set_script_timeout(service.timeout)
@@ -421,14 +724,18 @@ class BmaPageMonitor(PlanningReadMixin):
                     message=f"OT {number} criada e concluída em COMP ({index}/{len(orders)}).",
                 )
 
+            sharepoint_sync = self._sync_saved_ronda_orders_to_sharepoint(
+                monitor_id, driver, service, saved, created,
+            )
             self._update(
                 monitor_id, status="completed", stage="completed", progress=100,
                 elapsed_seconds=round(monotonic() - started_at),
                 ronda_ots_criadas=created, ronda_ots_salvas=saved,
+                ronda_sharepoint_sync=sharepoint_sync,
                 ronda_remaining=remaining_count,
                 message=(f"Lote concluído: {len(created)} OT(s) criada(s) e concluída(s) no BMA. "
                          f"{remaining_count} OT(s) permanecem na fila; {len(waiting)} grupo(s) aguardam execuções suficientes. "
-                         "Lista SharePoint não alterada."),
+                         f"{sharepoint_sync['message']}"),
             )
             self._close_browser(driver)
             driver = None
@@ -445,14 +752,19 @@ class BmaPageMonitor(PlanningReadMixin):
             }
             remaining_ids = [item_id for item_id in all_sharepoint_ids if item_id not in already_created]
             falhar_criacao_ronda(remaining_ids, message)
+            sharepoint_sync = self._sync_saved_ronda_orders_to_sharepoint(
+                monitor_id, driver, service, saved, created,
+            )
             self._update(
                 monitor_id, status="failed", stage="failed",
                 elapsed_seconds=round(monotonic() - started_at),
                 ronda_ots_criadas=created, ronda_ots_salvas=saved,
+                ronda_sharepoint_sync=sharepoint_sync,
                 failed_wonums=remaining_ids,
                 message=f"Lote interrompido: {message}. {len(saved)} OT(s) salvas com número no SQL; "
                     f"{len(created)} concluída(s) em COMP. "
-                    f"{'O Firefox ficará aberto para conferência.' if keep_browser_open else ''}",
+                    f"{sharepoint_sync['message']} "
+                    f"{'O Microsoft Edge ficará aberto para conferência.' if keep_browser_open else ''}",
             )
         finally:
             if not keep_browser_open:
@@ -466,7 +778,7 @@ class BmaPageMonitor(PlanningReadMixin):
 
     def start_bma_entry(self):
         if self._browser_lock.locked():
-            raise BMAServiceError("Outra operação está usando o Firefox. Aguarde antes de entrar no BMA.")
+            raise BMAServiceError("Outra operação está usando o Microsoft Edge. Aguarde antes de entrar no BMA.")
         monitor_id = uuid4().hex
         with self._lock:
             self._sessions[monitor_id] = {
@@ -489,7 +801,7 @@ class BmaPageMonitor(PlanningReadMixin):
             service = BMAService()
             self._update(
                 monitor_id, status="monitoring", stage="authenticating", progress=5,
-                message="Abrindo o Firefox e verificando a sessão do BMA.",
+                message="Abrindo o Microsoft Edge e verificando a sessão do BMA.",
             )
             driver = service._create_browser(page_load_strategy="eager", headless=False)
             self._registrar_driver(monitor_id, driver)
@@ -531,6 +843,122 @@ class BmaPageMonitor(PlanningReadMixin):
                         session["driver"] = None
                 self._browser_lock.release()
 
+    def _run_ronda_reconciliation(self, monitor_id: str):
+        driver = None
+        started_at = monotonic()
+        self._browser_lock.acquire()
+        try:
+            service = BMAService()
+            self._update(
+                monitor_id, status="monitoring", stage="authenticating_bma", progress=5,
+                message="Abrindo o Microsoft Edge e autenticando no BMA.",
+            )
+            driver = service._create_browser(page_load_strategy="eager", headless=False)
+            self._registrar_driver(monitor_id, driver)
+            driver.set_page_load_timeout(service.timeout)
+            driver.set_script_timeout(service.timeout)
+            try:
+                driver.get(WOTRACK_URL)
+            except TimeoutException:
+                pass
+
+            def bma_progress(stage, message, *_args, **_kwargs):
+                self._update(monitor_id, stage=stage, progress=15, message=message)
+
+            service._wait_for_work_tracking(driver, bma_progress)
+            self._update(
+                monitor_id, stage="reading_bma", progress=20,
+                message="Consultando o histórico de OTs NF no BMA.",
+            )
+            orders = service.coletar_ots_ronda_reconciliacao(driver, progress=bma_progress)
+            self._update(
+                monitor_id, stage="reading_sharepoint", progress=55,
+                message="Autenticando no SharePoint e lendo as linhas da lista AbrirOTRonda.",
+            )
+            professionals = listar_mao_de_obra(None, filtrar_nf=False)["profissionais"]
+
+            def sharepoint_progress(stage, message, _page=None, count=None):
+                progress = {
+                    "navegando": 58, "autenticacao": 62, "lendo_colunas": 68,
+                    "lendo_itens": 72, "concluido": 78,
+                }.get(stage, 65)
+                self._update(
+                    monitor_id, stage=stage, progress=progress,
+                    queue_total=count or 0, message=message,
+                )
+
+            sharepoint = coletar_ots_ronda(
+                driver, service.login_timeout, professionals, sharepoint_progress,
+            )
+            items = sharepoint.get("itens", [])
+            saved_items = salvar_itens_ronda_sharepoint(items)
+            saved_employees = salvar_funcionarios_ronda(sharepoint.get("funcionarios", []))
+            reconciliation = reconciliar_ots_ronda(items, orders, load_ronda_rules())
+            write_error = ""
+            try:
+                reconciliation = salvar_ots_ronda_conciliadas(
+                    driver, reconciliation, sharepoint_progress,
+                )
+            except BMAServiceError as exc:
+                write_error = str(exc).strip() or type(exc).__name__
+                for row in reconciliation:
+                    if row.get("resultado") in {"vinculo_direto", "vinculo_historico"}:
+                        row["atualizacao_sharepoint"] = "falha_gravacao"
+                        row["erro_atualizacao"] = write_error
+
+            outcomes = {}
+            for row in reconciliation:
+                key = row.get("resultado", "desconhecido")
+                outcomes[key] = outcomes.get(key, 0) + 1
+            summary = {
+                "ots_bma": len(orders),
+                "linhas_sharepoint": len(reconciliation),
+                "comp_ignoradas": sum(
+                    1 for item in items if str(item.get("status") or "").strip().upper() == "COMP"
+                ),
+                "vinculos_confirmados": sum(
+                    outcomes.get(key, 0) for key in ("vinculo_direto", "vinculo_historico")
+                ),
+                "atualizadas": sum(row.get("atualizacao_sharepoint") == "atualizada" for row in reconciliation),
+                "ambiguas": outcomes.get("ambiguo", 0),
+                "sem_correspondencia": outcomes.get("sem_correspondencia", 0),
+                "outcomes": outcomes,
+            }
+            message = (
+                f"Conciliação concluída: {summary['vinculos_confirmados']} vínculo(s) confirmado(s), "
+                f"{summary['atualizadas']} linha(s) atualizada(s), {summary['ambiguas']} ambígua(s) e "
+                f"{summary['sem_correspondencia']} sem correspondência. "
+                f"{summary['comp_ignoradas']} SharePoint COMP ignorada(s)."
+            )
+            if write_error:
+                message += f" Gravação SharePoint não concluída: {write_error}"
+            self._update(
+                monitor_id, status="completed", stage="completed", progress=100,
+                elapsed_seconds=round(monotonic() - started_at),
+                queue_total=len(reconciliation), collected_count=len(reconciliation),
+                ronda_reconciliation=reconciliation, ronda_reconciliation_summary=summary,
+                ronda_itens_salvos=saved_items, ronda_funcionarios_novos=saved_employees,
+                message=message,
+            )
+        except Exception as exc:
+            message = str(exc).strip() or type(exc).__name__
+            log.exception("[%s] conciliação de OTs de Ronda falhou", monitor_id)
+            self._update(
+                monitor_id, status="failed", stage="failed", progress=100,
+                elapsed_seconds=round(monotonic() - started_at), message=message,
+            )
+        finally:
+            if driver:
+                try:
+                    driver.quit()
+                except WebDriverException:
+                    pass
+            with self._lock:
+                session = self._sessions.get(monitor_id)
+                if session:
+                    session["driver"] = None
+            self._browser_lock.release()
+
     def _run_ronda_sharepoint(self, monitor_id: str):
         driver = None
         started_at = monotonic()
@@ -538,7 +966,7 @@ class BmaPageMonitor(PlanningReadMixin):
         try:
             service = BMAService()
             self._update(monitor_id, status="monitoring", stage="authenticating", progress=5,
-                         message="Abrindo o Firefox para autenticar no SharePoint.")
+                         message="Abrindo o Microsoft Edge para autenticar no SharePoint.")
             driver = service._create_browser(page_load_strategy="eager", headless=False)
             self._registrar_driver(monitor_id, driver)
             driver.set_page_load_timeout(service.timeout)
@@ -604,7 +1032,7 @@ class BmaPageMonitor(PlanningReadMixin):
             service = BMAService()
             self._update(
                 monitor_id, status="monitoring", stage="authenticating", progress=5,
-                message="Abrindo o Firefox para autenticar e atualizar o Excel no SharePoint.",
+                message="Abrindo o Microsoft Edge para autenticar e atualizar o Excel no SharePoint.",
             )
             driver = service._create_browser(page_load_strategy="eager", headless=False)
             self._registrar_driver(monitor_id, driver)
@@ -721,6 +1149,104 @@ class BmaPageMonitor(PlanningReadMixin):
             session = self._sessions.get(monitor_id)
             return deepcopy(session["state"]) if session else None
 
+    def planned_schedule_pdf(self, monitor_id: str, inicio: str = "", fim: str = "") -> bytes:
+        state = self.get(monitor_id)
+        if not state or state.get("mode") != "planning_check":
+            raise BMAServiceError("A verificação das OTs planejadas não foi encontrada.")
+        if state.get("status") != "completed":
+            raise BMAServiceError("Aguarde a verificação das OTs terminar para gerar o PDF.")
+        from services.pcm_pdf import render_bma_planned_pdf
+        return render_bma_planned_pdf(
+            state.get("resultados") or [],
+            state.get("selected_sectors") or state.get("setores") or [],
+            inicio,
+            fim,
+            state.get("selected_orders") or [],
+        )
+
+    def planning_results_excel(self, monitor_id: str) -> bytes:
+        state = self.get(monitor_id)
+        if not state or state.get("mode") != "planning_send":
+            raise BMAServiceError("O resultado do envio ao BMA não foi encontrado.")
+        if state.get("status") not in {"completed", "failed", "stopped"}:
+            raise BMAServiceError("Aguarde o envio ao BMA terminar para baixar o relatório completo.")
+
+        workbook = Workbook()
+        summary = workbook.active
+        summary.title = "Resumo"
+        summary.append(["Campo", "Valor"])
+        for row in (
+            ("ID do monitor", state.get("monitor_id")),
+            ("ID do planejamento", state.get("plan_id")),
+            ("Revisão", state.get("plan_revision")),
+            ("Status", state.get("status")),
+            ("Etapa", state.get("stage")),
+            ("Mensagem", state.get("message")),
+            ("Setores", ", ".join(state.get("selected_sectors", []))),
+            ("OTs selecionadas", ", ".join(state.get("selected_wonums", []))),
+            ("OTs processadas", state.get("processadas", 0)),
+            ("OTs planejadas", state.get("planejadas", 0)),
+            ("Pendentes", state.get("pendentes", 0)),
+            ("Com erro", state.get("com_erro", 0)),
+            ("Encerradas", state.get("encerradas", 0)),
+            ("Interrompidas", state.get("interrompidas", 0)),
+            ("Duração (segundos)", state.get("elapsed_seconds")),
+        ):
+            summary.append(list(row))
+
+        results = state.get("resultados") or []
+        detail = workbook.create_sheet("Ordens de trabalho")
+        detail_headers = (
+            "Número OT", "Situação", "Descrição", "Tipo", "Status", "Equipamento", "Localização",
+            "Data planejada", "Início planejado", "Término planejado", "Janela de execução",
+            "Dia de execução", "Executor", "Equipe responsável", "Duração planejada", "Prioridade",
+            "Erro", "Requisitos de mão de obra (JSON)", "Dados adicionais (JSON)",
+        )
+        detail.append(detail_headers)
+        requirements = workbook.create_sheet("Requisitos mão de obra")
+        requirements.append(("Número OT", "Especialidade", "ORGID", "Quantidade", "Horas normais"))
+        additional = workbook.create_sheet("Dados adicionais")
+        additional.append(("Número OT", "Campo", "Valor"))
+
+        for result in results:
+            detail.append([
+                result.get("numero_ot"), result.get("situacao_consulta"), result.get("descricao"),
+                result.get("tipo_ordem"), result.get("status"), result.get("equipamento"),
+                result.get("localizacao"), result.get("data_planejada"), result.get("inicio_planejado"),
+                result.get("termino_planejado"), result.get("janela_execucao"), result.get("dia_execucao"),
+                result.get("executor"), result.get("equipe_responsavel"), result.get("duracao_planejada"),
+                result.get("prioridade"), result.get("erro"),
+                json.dumps(result.get("requisitos_mao_de_obra") or [], ensure_ascii=False, default=str),
+                json.dumps(result.get("dados_adicionais") or {}, ensure_ascii=False, default=str),
+            ])
+            for requirement in result.get("requisitos_mao_de_obra") or []:
+                requirements.append([
+                    result.get("numero_ot"), requirement.get("especialidade"), requirement.get("orgid"),
+                    requirement.get("quantidade"), requirement.get("horas_normais"),
+                ])
+            for key, value in (result.get("dados_adicionais") or {}).items():
+                additional.append([
+                    result.get("numero_ot"), key,
+                    value if isinstance(value, (str, int, float, bool)) or value is None
+                    else json.dumps(value, ensure_ascii=False, default=str),
+                ])
+
+        header_fill = PatternFill("solid", fgColor="17365D")
+        for sheet in workbook.worksheets:
+            sheet.freeze_panes = "A2"
+            sheet.auto_filter.ref = sheet.dimensions
+            for cell in sheet[1]:
+                cell.font = Font(color="FFFFFF", bold=True)
+                cell.fill = header_fill
+            for column in sheet.columns:
+                cells = list(column)
+                width = min(max(max(len(str(cell.value or "")) for cell in cells) + 2, 12), 60)
+                sheet.column_dimensions[cells[0].column_letter].width = width
+
+        output = BytesIO()
+        workbook.save(output)
+        return output.getvalue()
+
     def latest(self, mode: str):
         with self._lock:
             matches = [session["state"] for session in self._sessions.values()
@@ -747,11 +1273,11 @@ class BmaPageMonitor(PlanningReadMixin):
                 completed_bma_driver = session.get("driver")
                 session["driver"] = None
                 session["state"].update(
-                    status="stopped", stage="stopped", message="Sessão Firefox do BMA encerrada.",
+                    status="stopped", stage="stopped", message="Sessão Microsoft Edge do BMA encerrada.",
                 )
             else:
                 session["state"]["status"] = "stopping"
-                session["state"]["message"] = "Encerrando o monitor e a sessão Firefox."
+                session["state"]["message"] = "Encerrando o monitor e a sessão Microsoft Edge."
             state = deepcopy(session["state"])
         if completed_bma_driver:
             self._close_browser(completed_bma_driver)
@@ -1291,14 +1817,23 @@ class BmaPageMonitor(PlanningReadMixin):
     def _fill_general_dates(self, monitor_id, driver, order):
         self._switch_to_manage_frame(driver)
         self._click_tab(driver, "Ordem de Trabalho")
+        planned_field = order.get("planned_field")
+        if planned_field:
+            value = datetime.fromisoformat(order["planned_value"])
+            field = self._find_labeled_input(driver, planned_field)
+            if not field:
+                raise BMAServiceError(f"Campo {planned_field} ausente na OT {order['wonum']}.")
+            self._replace_input(field, value.strftime("%d/%m/%Y %H:%M"))
+            self._save_current_order(driver)
+            return
         start = datetime.fromisoformat(order["planned_start"])
         finish = datetime.fromisoformat(order["planned_finish"])
         start_field = self._find_labeled_input(driver, "Início planejado")
         finish_field = self._find_labeled_input(driver, "Final planejado")
         if not start_field or not finish_field:
             raise BMAServiceError(f"Campos de datas planejadas ausentes na OT {order['wonum']}.")
-        self._replace_input(start_field, start.strftime("%d/%m/%Y %H:%M"))
         self._replace_input(finish_field, finish.strftime("%d/%m/%Y %H:%M"))
+        self._replace_input(start_field, start.strftime("%d/%m/%Y %H:%M"))
         self._save_current_order(driver)
 
         def dates_saved():
@@ -1310,7 +1845,8 @@ class BmaPageMonitor(PlanningReadMixin):
             current_finish = self._parse_maximo_datetime(
                 self._input_value(self._find_labeled_input(driver, "Final planejado")),
             )
-            return current_start == start and current_finish == finish
+            return (current_start == start and current_finish is not None
+                    and start < current_finish <= finish)
 
         self._wait_until(monitor_id, dates_saved, f"As datas da OT {order['wonum']} não foram salvas.")
 
@@ -1371,7 +1907,7 @@ class BmaPageMonitor(PlanningReadMixin):
                 self._input_value(self._find_labeled_input(driver, "Final planejado")),
             )
             if (status.casefold() != "prepared" or current_start != expected_start
-                    or current_finish != expected_finish):
+                    or current_finish is None or not expected_start < current_finish <= expected_finish):
                 return False
 
             self._click_tab(driver, "Atribuições")
@@ -1485,7 +2021,7 @@ class BmaPageMonitor(PlanningReadMixin):
                     session["driver"] = driver
             driver.set_page_load_timeout(service.timeout)
             self._update(monitor_id, status="monitoring", message=(
-                "Firefox aberto para autenticação do BMA; aguardando os controles do Maximo."
+                "Microsoft Edge aberto para autenticação do BMA; aguardando os controles do Maximo."
             ))
             try:
                 driver.get(WOTRACK_URL)
@@ -1540,9 +2076,9 @@ class BmaPageMonitor(PlanningReadMixin):
                     self._update(
                         monitor_id, status="monitoring", stage="authenticating",
                         message=(
-                            "Email enviado; conclua a senha ou MFA na janela do Firefox."
+                            "Email enviado; conclua a senha ou MFA na janela do Microsoft Edge."
                             if email_submitted else
-                            "Conclua o login/MFA na janela do Firefox; o monitor continuará após o redirecionamento."
+                            "Conclua o login/MFA na janela do Microsoft Edge; o monitor continuará após o redirecionamento."
                         ),
                         fields=fields, elapsed_seconds=round(monotonic() - started_at),
                         page_url=page_url, page_title=page_title,
@@ -1657,7 +2193,7 @@ class BmaPageMonitor(PlanningReadMixin):
                 if queue_completed:
                     self._update(
                         monitor_id, status="completed", stage="completed",
-                        message=f"Fila concluída: {len(wonums)} OT(s) conferida(s). Firefox encerrado.",
+                        message=f"Fila concluída: {len(wonums)} OT(s) conferida(s). Microsoft Edge encerrado.",
                         elapsed_seconds=round(monotonic() - started_at),
                     )
                     break
@@ -1703,6 +2239,88 @@ class BmaPageMonitor(PlanningReadMixin):
                     session["driver"] = None
             self._browser_lock.release()
 
+    def _run_planned_search(self, monitor_id: str, setores: list[str], inicio: str, fim: str):
+        driver = None
+        started_at = monotonic()
+        self._browser_lock.acquire()
+        try:
+            service = BMAService()
+            driver = service._create_browser(page_load_strategy="eager", headless=False)
+            with self._lock:
+                session = self._sessions.get(monitor_id)
+                if session:
+                    session["driver"] = driver
+            driver.set_page_load_timeout(service.timeout)
+            driver.set_script_timeout(service.timeout)
+            self._update(monitor_id, status="monitoring", stage="authenticating", progress=5,
+                         message="Conclua login/MFA no Microsoft Edge; a busca das OTs continuará.")
+            try:
+                driver.get(WOTRACK_URL)
+            except TimeoutException:
+                pass
+            service._wait_for_work_tracking(
+                driver,
+                lambda stage, message, *_args: self._update(
+                    monitor_id, stage=stage, progress=15, message=message,
+                ),
+            )
+            records, _ = service._collect_planning(
+                setores,
+                lambda stage, message, page, count: self._update(
+                    monitor_id, stage=stage, progress=20 if stage != "oslc_concluido" else 85,
+                    message=message, page_atual=page, queue_total=count or len(records) if "records" in locals() else 0,
+                ),
+                include_labor=False,
+                planned_period=(inicio, fim),
+                driver=driver,
+                existing_orders=[],
+            )
+            upsert_ordens_trabalho(records, setores)
+            planned_orders = []
+            for record in records:
+                def value(key):
+                    raw = record.get(key, "")
+                    if isinstance(raw, dict):
+                        return str(raw.get("value") or raw.get("_value") or raw.get("description") or "")
+                    return str(raw or "")
+                planned_orders.append({
+                    "siteid": value("siteid") or "RES",
+                    "wonum": value("wonum"),
+                    "status": value("status"),
+                    "description": value("description"),
+                    "worktype": value("worktype"),
+                    "maintenanceshop": value("maintenanceshop"),
+                    "schedstart": value("schedstart"),
+                    "schedfinish": value("schedfinish"),
+                    "targstartdate": value("targstartdate"),
+                    "targcompdate": value("targcompdate"),
+                    "estdur": value("estdur"),
+                    "estlabhrs": value("estlabhrs"),
+                })
+            self._update(
+                monitor_id, status="completed", stage="completed", progress=100,
+                processadas=len(planned_orders), queue_total=len(planned_orders),
+                planned_orders=planned_orders,
+                selected_wonums=[order["wonum"] for order in planned_orders],
+                elapsed_seconds=round(monotonic() - started_at),
+                message=f"Busca concluída: {len(planned_orders)} OT(s) planejada(s) encontrada(s).",
+            )
+        except Exception as exc:
+            self._update(monitor_id, status="failed", stage="failed", progress=100,
+                         elapsed_seconds=round(monotonic() - started_at),
+                         message=f"Falha ao buscar OTs planejadas no BMA: {str(exc).strip() or type(exc).__name__}")
+        finally:
+            if driver:
+                try:
+                    driver.quit()
+                except WebDriverException:
+                    pass
+            with self._lock:
+                session = self._sessions.get(monitor_id)
+                if session:
+                    session["driver"] = None
+            self._browser_lock.release()
+
     def _run_search_only(self, monitor_id: str, wonum: str):
         self._run_read_only(monitor_id, wonum)
 
@@ -1716,7 +2334,7 @@ class BmaPageMonitor(PlanningReadMixin):
                 if not session or session["stop"].is_set():
                     return
             service = BMAService()
-            self._update(monitor_id, message="Abrindo Rastreamento de Ordem no Firefox.", progress=10)
+            self._update(monitor_id, message="Abrindo Rastreamento de Ordem no Microsoft Edge.", progress=10)
             driver = service._create_browser(page_load_strategy="eager", headless=False)
             with self._lock:
                 session = self._sessions.get(monitor_id)
@@ -1745,7 +2363,7 @@ class BmaPageMonitor(PlanningReadMixin):
                         status="completed",
                         stage="opened",
                         progress=100,
-                        message="Rastreamento de Ordem aberto no Firefox.",
+                        message="Rastreamento de Ordem aberto no Microsoft Edge.",
                         selected_wonums=[],
                         queue_total=0,
                         current_order_index=0,
@@ -1786,7 +2404,7 @@ class BmaPageMonitor(PlanningReadMixin):
                 if not session or session["stop"].is_set():
                     return
             service = BMAService()
-            self._update(monitor_id, message="Abrindo Firefox para autenticar no BMA.", progress=5)
+            self._update(monitor_id, message="Abrindo Microsoft Edge para autenticar no BMA.", progress=5)
             driver = service._create_browser(page_load_strategy="eager", headless=False)
             with self._lock:
                 session = self._sessions.get(monitor_id)
@@ -1795,7 +2413,7 @@ class BmaPageMonitor(PlanningReadMixin):
             driver.set_page_load_timeout(service.timeout)
             self._update(
                 monitor_id, status="monitoring", stage="authenticating", progress=5,
-                message="Conclua o login/MFA na janela do Firefox; a fila continuará após o acesso ao Maximo.",
+                message="Conclua o login/MFA na janela do Microsoft Edge; a fila continuará após o acesso ao Maximo.",
             )
             if not self._wait_for_preparation_tracking(monitor_id, driver, service, started_at):
                 return
@@ -1951,7 +2569,7 @@ class BmaPageMonitor(PlanningReadMixin):
                             self._update(monitor_id, stage="authenticating", message="Acionando o login do BMA.")
                             login_button.click()
                             login_clicked = True
-                message = "Conclua o login/MFA na janela do Firefox; a coleta continuará após o redirecionamento."
+                message = "Conclua o login/MFA na janela do Microsoft Edge; a coleta continuará após o redirecionamento."
                 stage = "authenticating"
             else:
                 if tracking_wait_started_at is None:
@@ -2003,7 +2621,7 @@ class BmaPageMonitor(PlanningReadMixin):
                 if not session or session["stop"].is_set():
                     return
             service = BMAService()
-            self._update(monitor_id, message="Iniciando Firefox para abrir a OT.", progress=10)
+            self._update(monitor_id, message="Iniciando Microsoft Edge para abrir a OT.", progress=10)
             driver = service._create_browser(page_load_strategy="eager", headless=False)
             with self._lock:
                 session = self._sessions.get(monitor_id)
@@ -2069,7 +2687,7 @@ class BmaPageMonitor(PlanningReadMixin):
                     if submitted and open_order else
                     f"OT {wonum} enviada no filtro. A busca está aberta; nenhum resultado foi aberto ou alterado."
                     if submitted else
-                    "Conclua o login/MFA na janela Firefox; a busca será enviada ao aparecer o rastreamento."
+                    "Conclua o login/MFA na janela do Microsoft Edge; a busca será enviada ao aparecer o rastreamento."
                     if not authenticated else
                     f"Aguardando o campo de busca do Rastreamento de Ordem de Trabalho para inserir {wonum}."
                 )
